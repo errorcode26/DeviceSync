@@ -1,0 +1,43 @@
+# Gradle, Kotlin & Build outputs
+.gradle/
+.kotlin/
+build/
+**/build/
+bin/
+out/
+.cxx/
+.externalNativeBuild/
+
+# Android / Local environment
+local.properties
+captures/
+.navigation/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.cs3
+*.jks
+*.keystore
+*.log
+*.hprof
+
+# IDE
+.idea/
+*.iml
+.vscode/
+gradle-app.setting
+
+# Python cache, virtualenvs & local serving/scratch outputs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+scratch/
+_served_repo/
+dist/
+releases/
+
+# OS artifacts
+Thumbs.db
+.DS_Store

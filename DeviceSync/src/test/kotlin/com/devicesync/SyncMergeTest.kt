@@ -1,0 +1,385 @@
+package com.devicesync
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class SyncMergeTest {
+
+    private fun history(
+        id: Int,
+        updateTime: Long,
+        name: String = "Show $id",
+        episodeId: Int? = id * 10,
+        position: Long = 60_000L,
+        duration: Long = 1_800_000L,
+    ) = HistoryRecord(
+        parentId = id,
+        episodeId = episodeId,
+        episode = 2,
+        season = 1,
+        updateTime = updateTime,
+        isFromDownload = false,
+        name = name,
+        url = "https://example.test/show/$id",
+        apiName = "Provider",
+        type = "TvSeries",
+        poster = "https://example.test/poster/$id.jpg",
+        position = position,
+        duration = duration,
+    )
+
+    private fun bookmark(
+        id: Int,
+        bookmarkedTime: Long,
+        name: String = "Bookmark $id",
+    ) = BookmarkRecord(
+        id = id,
+        watchState = 0,
+        bookmarkedTime = bookmarkedTime,
+        latestUpdatedTime = bookmarkedTime,
+        name = name,
+        url = "https://example.test/show/$id",
+        apiName = "Provider",
+        type = "Movie",
+        posterUrl = null,
+        year = 2020,
+        plot = null,
+    )
+
+    private fun plugin(name: String, version: Int, hash: String = "hash-$name-$version") = PluginRecord(
+        internalName = name,
+        version = version,
+        fileName = "$name.cs3",
+        sha256 = hash,
+        size = 1024,
+        repositoryUrl = "https://example.test/repo.json",
+        url = "https://example.test/$name.cs3",
+    )
+
+    // ---------------------------------------------------------------- wire
+
+    @Test
+    fun `wire round trip keeps every field`() {
+        val payload = SyncPayload(
+            device = "Pixel | 7\nsecond line",
+            isNewDevice = false,
+            historyCount = 3,
+            bookmarkCount = 2,
+            history = listOf(history(1, 1000L, name = "100% | real")),
+            bookmarks = listOf(bookmark(5, 2000L, name = "A%B")),
+            plugins = listOf(plugin("Provider", 4)),
+            repos = listOf("https://example.test/repo.json"),
+            historyTombstones = listOf(Tombstone(9, 3000L)),
+            bookmarkTombstones = listOf(Tombstone(8, 4000L)),
+        )
+
+        val decoded = SyncWire.decode(SyncWire.encode(payload))
+
+        assertNotNull(decoded)
+        assertEquals(payload, decoded)
+    }
+
+    @Test
+    fun `wire decode rejects unrelated text`() {
+        assertNull(SyncWire.decode("<html>not a payload</html>"))
+        assertNull(SyncWire.decode(""))
+    }
+
+    @Test
+    fun `wire decode skips malformed rows but keeps the rest`() {
+        val text = buildString {
+            append("DS1\n")
+            append("device=Phone\n")
+            append("H|not-a-number|||||\n")
+            append("H|1|10|2|1|1000|0|Show|url|api|TvSeries||0|0\n")
+        }
+
+        val decoded = SyncWire.decode(text)
+
+        assertNotNull(decoded)
+        assertEquals(1, decoded!!.history.size)
+        assertEquals(1, decoded.warnings.size)
+    }
+
+    // ------------------------------------------------------------- history
+
+    @Test
+    fun `newer remote history wins`() {
+        val local = SyncPayload(history = listOf(history(1, 1000L, name = "Old")))
+        val remote = SyncPayload(history = listOf(history(1, 2000L, name = "New")))
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(1, plan.historyWrites.size)
+        assertEquals("New", plan.historyWrites.first().name)
+        assertEquals(0, plan.historyAdded)
+        assertEquals(1, plan.historyUpdated)
+    }
+
+    @Test
+    fun `older remote history is ignored`() {
+        val local = SyncPayload(history = listOf(history(1, 5000L, name = "Mine")))
+        val remote = SyncPayload(history = listOf(history(1, 1000L, name = "Theirs")))
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertTrue(plan.historyWrites.isEmpty())
+    }
+
+    @Test
+    fun `history tombstone deletes older local row`() {
+        val local = SyncPayload(history = listOf(history(1, 1000L)))
+        val remote = SyncPayload(historyTombstones = listOf(Tombstone(1, 2000L)))
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf(1), plan.historyDeletes)
+        assertEquals(1, plan.historyTombstonesToStore.size)
+    }
+
+    @Test
+    fun `history tombstone leaves newer local row alone`() {
+        val local = SyncPayload(history = listOf(history(1, 5000L)))
+        val remote = SyncPayload(historyTombstones = listOf(Tombstone(1, 2000L)))
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertTrue(plan.historyDeletes.isEmpty())
+        assertTrue(plan.historyTombstonesToStore.isEmpty())
+    }
+
+    @Test
+    fun `deleted row does not come back through the same payload`() {
+        val local = SyncPayload(history = listOf(history(1, 1000L)))
+        val remote = SyncPayload(
+            history = listOf(history(1, 1000L)),
+            historyTombstones = listOf(Tombstone(1, 2000L)),
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertTrue(plan.historyWrites.isEmpty())
+        assertEquals(listOf(1), plan.historyDeletes)
+    }
+
+    // ----------------------------------------------------------- bookmarks
+
+    @Test
+    fun `bookmarks merge by bookmarked time`() {
+        val local = SyncPayload(bookmarks = listOf(bookmark(1, 1000L, name = "Old")))
+        val remote = SyncPayload(
+            bookmarks = listOf(
+                bookmark(1, 2000L, name = "New"),
+                bookmark(2, 1500L, name = "Second"),
+            )
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(2, plan.bookmarkWrites.size)
+        assertEquals(1, plan.bookmarksAdded)
+        assertEquals(1, plan.bookmarksUpdated)
+    }
+
+    @Test
+    fun `bookmark tombstone deletes older local row`() {
+        val local = SyncPayload(bookmarks = listOf(bookmark(1, 1000L)))
+        val remote = SyncPayload(bookmarkTombstones = listOf(Tombstone(1, 3000L)))
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf(1), plan.bookmarkDeletes)
+    }
+
+    // ------------------------------------------------------------- plugins
+
+    @Test
+    fun `plugin plan only moves forward`() {
+        val local = SyncPayload(plugins = listOf(plugin("A", 3), plugin("B", 1)))
+        val remote = SyncPayload(
+            plugins = listOf(
+                plugin("A", 2), // older, ignore
+                plugin("B", 5), // newer, install
+                plugin("C", 1), // missing, install
+            )
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf("B", "C"), plan.pluginsToInstall.map { it.internalName })
+    }
+
+    @Test
+    fun `repositories are deduplicated`() {
+        val local = SyncPayload(repos = listOf("https://a/repo.json"))
+        val remote = SyncPayload(
+            repos = listOf("https://a/repo.json", "https://b/repo.json", "https://b/repo.json")
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf("https://b/repo.json"), plan.reposToAdd)
+    }
+
+    // --------------------------------------------------------------- scope
+
+    @Test
+    fun `scope filter removes disabled sections`() {
+        val payload = SyncPayload(
+            history = listOf(history(1, 1000L)),
+            bookmarks = listOf(bookmark(1, 1000L)),
+            plugins = listOf(plugin("A", 1)),
+            repos = listOf("https://example.test/repo.json"),
+            historyTombstones = listOf(Tombstone(2, 1000L)),
+        )
+
+        val pluginsOnly = payload.filtered(SyncScope(plugins = true, history = false, bookmarks = false))
+
+        assertTrue(pluginsOnly.history.isEmpty())
+        assertTrue(pluginsOnly.bookmarks.isEmpty())
+        assertTrue(pluginsOnly.historyTombstones.isEmpty())
+        assertEquals(1, pluginsOnly.plugins.size)
+        assertEquals(1, pluginsOnly.repos.size)
+    }
+
+    // -------------------------------------------------------------- result
+
+    @Test
+    fun `summary lists what changed`() {
+        val result = SyncResult(
+            ok = true,
+            durationMs = 2500L,
+            historyAdded = 2,
+            historyUpdated = 1,
+            historyDeleted = 3,
+            bookmarksAdded = 4,
+            pluginsInstalled = 1,
+        )
+
+        val summary = result.summary()
+
+        assertTrue(summary.contains("History: 2 new, 1 updated, 3 removed"))
+        assertTrue(summary.contains("Bookmarks: 4 new"))
+        assertTrue(summary.contains("Plugins installed: 1"))
+        assertTrue(summary.contains("Finished in 2.5s"))
+    }
+
+    @Test
+    fun `failed result shows the reason`() {
+        val summary = SyncResult(ok = false, message = "No device found.").summary()
+        assertEquals("No device found.", summary)
+    }
+
+    @Test
+    fun `new device is detected from empty inventory`() {
+        assertTrue(DeviceInventory(0, 0, 0).isNew)
+        assertFalse(DeviceInventory(1, 0, 0).isNew)
+        assertFalse(DeviceInventory(0, 0, 1).isNew)
+    }
+
+    // -------------------------------------------------------------- preview
+
+    @Test
+    fun `preview says an empty peer receives everything`() {
+        val local = SyncPayload(
+            device = "Phone",
+            historyCount = 10,
+            bookmarkCount = 2,
+            account = "Me",
+            accountIndex = 0,
+        )
+        val peer = SyncPayload(device = "Tablet", account = "Me", accountIndex = 0)
+
+        val preview = SyncPreview.from(local, peer)
+
+        assertTrue(preview.peerIsNew)
+        assertTrue(preview.accountsMatch)
+        assertTrue(preview.headline().contains("Tablet is empty"))
+        assertTrue(preview.detailLines(1_000L).any { it == "Newest history: none on either device" })
+    }
+
+    @Test
+    fun `preview names the device with the newest history`() {
+        val now = 10_000_000L
+        val local = SyncPayload(
+            device = "Phone",
+            historyCount = 3,
+            newestHistoryTime = now - 60_000,
+            accountIndex = 0,
+        )
+        val peer = SyncPayload(
+            device = "Tablet",
+            historyCount = 4,
+            newestHistoryTime = now - 7_200_000,
+            accountIndex = 0,
+        )
+
+        val lines = SyncPreview.from(local, peer).detailLines(now)
+
+        assertTrue(lines.any { it == "Newest history: this device, 1 min ago" })
+        assertTrue(lines.any { it == "Newest bookmarks: none on either device" })
+    }
+
+    @Test
+    fun `different profile indexes block the preview`() {
+        val local = SyncPayload(device = "Phone", historyCount = 3, account = "A", accountIndex = 0)
+        val peer = SyncPayload(device = "Tablet", historyCount = 4, account = "B", accountIndex = 1)
+
+        val preview = SyncPreview.from(local, peer)
+
+        assertFalse(preview.accountsMatch)
+        assertTrue(preview.detailLines(1_000L).any { it.contains("Different profiles") })
+    }
+
+    @Test
+    fun `same profile index matches even when names differ`() {
+        val local = SyncPayload(device = "Phone", account = "Living room", accountIndex = 0)
+        val peer = SyncPayload(device = "Tablet", account = "Default", accountIndex = 0)
+
+        assertTrue(SyncPreview.from(local, peer).accountsMatch)
+    }
+
+    @Test
+    fun `wire keeps the profile and newest timestamps`() {
+        val payload = SyncPayload(
+            device = "Phone",
+            account = "Me",
+            accountIndex = 2,
+            newestHistoryTime = 123L,
+            newestBookmarkTime = 456L,
+        )
+
+        val decoded = SyncWire.decode(SyncWire.encode(payload))
+
+        assertNotNull(decoded)
+        assertEquals("Me", decoded!!.account)
+        assertEquals(2, decoded.accountIndex)
+        assertEquals(123L, decoded.newestHistoryTime)
+        assertEquals(456L, decoded.newestBookmarkTime)
+    }
+
+    @Test
+    fun `summary reports sent plugins and caps error list`() {
+        val result = SyncResult(
+            ok = true,
+            durationMs = 1200L,
+            pluginsInstalled = 2,
+            pluginsSent = 3,
+            reposAdded = 1,
+            errors = (1..8).map { "err $it" },
+        )
+
+        val summary = result.summary()
+
+        assertTrue(summary.contains("Plugins installed: 2"))
+        assertTrue(summary.contains("Plugins sent: 3"))
+        assertTrue(summary.contains("Repositories added: 1"))
+        assertTrue(summary.contains("- err 6"))
+        assertFalse(summary.contains("- err 7"))
+        assertTrue(summary.contains("- and 2 more"))
+    }
+}
