@@ -1,6 +1,8 @@
 # Gradle, Kotlin & Build outputs
 .gradle/
+**/.gradle/
 .kotlin/
+**/.kotlin/
 build/
 **/build/
 bin/
