@@ -11,6 +11,7 @@ class DeviceSyncPlugin : Plugin() {
 
     override fun load(context: Context) {
         appContext = context.applicationContext
+        AutoSync.start(context.applicationContext)
 
         openSettings = { ctx ->
             val activity = ctx.findActivity()
@@ -21,15 +22,14 @@ class DeviceSyncPlugin : Plugin() {
     }
 
     override fun beforeUnload() {
+        AutoSync.stop()
         SyncSession.stop()
         currentActivity = null
     }
 
     companion object {
-        // 2 adds account/profile fields to the wire format. Devices on
-        // different versions refuse to pair instead of merging the wrong
-        // profile's data.
-        const val PROTOCOL_VERSION = 2
+        // 3 adds per-episode marked-watched state and episode progress rows.
+        const val PROTOCOL_VERSION = 3
 
         @Volatile
         var appContext: Context? = null

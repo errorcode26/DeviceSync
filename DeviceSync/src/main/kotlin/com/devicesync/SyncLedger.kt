@@ -21,8 +21,10 @@ class SyncLedger(
         private const val PREFS = "devicesync_ledger"
         private const val KEY_HISTORY = "known_history"
         private const val KEY_BOOKMARKS = "known_bookmarks"
+        private const val KEY_WATCHED_TIMES = "known_watched_times"
         private const val KEY_HISTORY_TOMBSTONES = "history_tombstones"
         private const val KEY_BOOKMARK_TOMBSTONES = "bookmark_tombstones"
+        private const val KEY_WATCHED_TOMBSTONES = "watched_tombstones"
         private const val TOMBSTONE_TTL_MS = 180L * 24 * 60 * 60 * 1000
     }
 
@@ -45,6 +47,30 @@ class SyncLedger(
 
     fun bookmarkTombstones(): List<Tombstone> = readTombstones(key(KEY_BOOKMARK_TOMBSTONES))
 
+    fun watchedTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_WATCHED_TIMES), minTime = 0L)
+
+    fun watchedTombstones(): List<Tombstone> = readTombstones(key(KEY_WATCHED_TOMBSTONES))
+
+    fun setWatchedTimes(times: Map<Int, Long>) {
+        writeIdTimeMap(key(KEY_WATCHED_TIMES), times)
+    }
+
+    fun recordWatched(entries: Collection<WatchedEpisodeRecord>) {
+        if (entries.isEmpty()) return
+        val merged = watchedTimes().toMutableMap()
+        entries.forEach { merged[it.id] = maxOf(merged[it.id] ?: 0L, it.updatedAt) }
+        setWatchedTimes(merged)
+        removeWatchedTombstones(entries.map { it.id })
+    }
+
+    fun forgetWatched(ids: Collection<Int>) {
+        if (ids.isEmpty()) return
+        val updated = watchedTimes().toMutableMap()
+        var changed = false
+        ids.forEach { if (updated.remove(it) != null) changed = true }
+        if (changed) setWatchedTimes(updated)
+    }
+
     fun addHistoryTombstones(ids: Collection<Int>, time: Long) {
         if (ids.isEmpty()) return
         storeTombstones(key(KEY_HISTORY_TOMBSTONES), ids.map { Tombstone(it, time) })
@@ -55,12 +81,29 @@ class SyncLedger(
         storeTombstones(key(KEY_BOOKMARK_TOMBSTONES), ids.map { Tombstone(it, time) })
     }
 
+    fun addWatchedTombstones(ids: Collection<Int>, time: Long) {
+        if (ids.isEmpty()) return
+        storeTombstones(key(KEY_WATCHED_TOMBSTONES), ids.map { Tombstone(it, time) })
+    }
+
     fun storeHistoryTombstones(tombstones: Collection<Tombstone>) {
         storeTombstones(key(KEY_HISTORY_TOMBSTONES), tombstones)
     }
 
     fun storeBookmarkTombstones(tombstones: Collection<Tombstone>) {
         storeTombstones(key(KEY_BOOKMARK_TOMBSTONES), tombstones)
+    }
+
+    fun storeWatchedTombstones(tombstones: Collection<Tombstone>) {
+        storeTombstones(key(KEY_WATCHED_TOMBSTONES), tombstones)
+    }
+
+    fun removeWatchedTombstones(ids: Collection<Int>) {
+        if (ids.isEmpty()) return
+        val toRemove = ids.toSet()
+        val remaining = readIdTimeMap(key(KEY_WATCHED_TOMBSTONES), minTime = System.currentTimeMillis() - TOMBSTONE_TTL_MS)
+            .filterKeys { it !in toRemove }
+        writeIdTimeMap(key(KEY_WATCHED_TOMBSTONES), remaining)
     }
 
     fun commit(historyIds: Set<Int>, bookmarkIds: Set<Int>) {
@@ -75,32 +118,43 @@ class SyncLedger(
         prefs.edit()
             .remove(key(KEY_HISTORY))
             .remove(key(KEY_BOOKMARKS))
+            .remove(key(KEY_WATCHED_TIMES))
             .remove(key(KEY_HISTORY_TOMBSTONES))
             .remove(key(KEY_BOOKMARK_TOMBSTONES))
+            .remove(key(KEY_WATCHED_TOMBSTONES))
             .apply()
     }
 
-    private fun readTombstones(key: String): List<Tombstone> {
-        val raw = prefs.getString(key, "") ?: return emptyList()
-        if (raw.isBlank()) return emptyList()
-
+    private fun readTombstones(prefKey: String): List<Tombstone> {
         val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
-        return raw.split(';').mapNotNull { entry ->
-            val id = entry.substringBefore(':', "").toIntOrNull() ?: return@mapNotNull null
-            val time = entry.substringAfter(':', "").toLongOrNull() ?: return@mapNotNull null
-            if (time < cutoff) null else Tombstone(id, time)
-        }
+        return readIdTimeMap(prefKey, cutoff).entries.map { Tombstone(it.key, it.value) }
     }
 
-    private fun storeTombstones(key: String, incoming: Collection<Tombstone>) {
+    private fun storeTombstones(prefKey: String, incoming: Collection<Tombstone>) {
         if (incoming.isEmpty()) return
 
-        val merged = readTombstones(key).associate { it.id to it.time }.toMutableMap()
+        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        val merged = readIdTimeMap(prefKey, cutoff).toMutableMap()
         incoming.forEach { tomb ->
             merged[tomb.id] = maxOf(merged[tomb.id] ?: 0L, tomb.time)
         }
+        writeIdTimeMap(prefKey, merged)
+    }
 
-        val encoded = merged.entries.joinToString(";") { "${it.key}:${it.value}" }
-        prefs.edit().putString(key, encoded).apply()
+    private fun readIdTimeMap(prefKey: String, minTime: Long): Map<Int, Long> {
+        val raw = prefs.getString(prefKey, "") ?: return emptyMap()
+        if (raw.isBlank()) return emptyMap()
+        val result = linkedMapOf<Int, Long>()
+        raw.split(';').forEach { entry ->
+            val id = entry.substringBefore(':', "").toIntOrNull() ?: return@forEach
+            val time = entry.substringAfter(':', "").toLongOrNull() ?: return@forEach
+            if (time >= minTime) result[id] = time
+        }
+        return result
+    }
+
+    private fun writeIdTimeMap(prefKey: String, map: Map<Int, Long>) {
+        val encoded = map.entries.joinToString(";") { "${it.key}:${it.value}" }
+        prefs.edit().putString(prefKey, encoded).apply()
     }
 }

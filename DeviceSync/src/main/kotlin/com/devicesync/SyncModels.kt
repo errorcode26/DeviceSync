@@ -49,6 +49,22 @@ data class PluginRecord(
 
 data class Tombstone(val id: Int, val time: Long)
 
+data class WatchedEpisodeRecord(val id: Int, val updatedAt: Long)
+
+data class EpisodeProgressRecord(
+    val episodeId: Int,
+    val position: Long,
+    val duration: Long,
+)
+
+data class DeviceRecord(
+    val deviceId: String,
+    val deviceName: String,
+    val accountIndex: Int,
+    val accountName: String,
+    val lastSeenAt: Long,
+)
+
 data class SyncScope(
     val plugins: Boolean,
     val history: Boolean,
@@ -77,14 +93,34 @@ data class DeviceInventory(
     val history: Int,
     val bookmarks: Int,
     val plugins: Int,
+    val watched: Int = 0,
 ) {
-    val isNew: Boolean get() = history == 0 && bookmarks == 0 && plugins == 0
+    val isNew: Boolean get() = history == 0 && bookmarks == 0 && plugins == 0 && watched == 0
 
     fun describe(): String = when {
         isNew -> "new device, nothing to overwrite"
+        watched > 0 -> "$history history, $watched watched, $bookmarks bookmarks, $plugins plugins"
         else -> "$history history, $bookmarks bookmarks, $plugins plugins"
     }
 }
+
+enum class VerdictKind {
+    IN_SYNC,
+    PEER_NEWER,
+    LOCAL_NEWER,
+    DIFFERENT_CHANGES,
+    PEER_EMPTY,
+    LOCAL_EMPTY,
+    PROFILE_MISMATCH,
+}
+
+data class SyncVerdict(
+    val kind: VerdictKind,
+    val badge: String,
+    val title: String,
+    val detail: String,
+    val remoteSummary: String,
+)
 
 /**
  * What the user is about to do, in words, before anything is written.
@@ -104,6 +140,7 @@ data class SyncPreview(
     val peerNewestHistory: Long = 0L,
     val localNewestBookmark: Long = 0L,
     val peerNewestBookmark: Long = 0L,
+    val knownDevices: List<DeviceRecord> = emptyList(),
 ) {
     /**
      * Profiles are identified by index, not by name: two devices may both be
@@ -120,6 +157,75 @@ data class SyncPreview(
 
     val peerIsNew: Boolean get() = peer.isNew
     val localIsNew: Boolean get() = local.isNew
+
+    /** Concise status verdict answering what was found, which side is newer, and what gets updated. */
+    fun verdict(remoteLabel: String = peerName, now: Long = System.currentTimeMillis()): SyncVerdict {
+        val mineTime = maxOf(localNewestHistory, localNewestBookmark)
+        val theirsTime = maxOf(peerNewestHistory, peerNewestBookmark)
+        val peerDesc = peer.describe()
+
+        if (!accountsMatch) {
+            return SyncVerdict(
+                kind = VerdictKind.PROFILE_MISMATCH,
+                badge = "WRONG PROFILE",
+                title = "Profile mismatch",
+                detail = "Here: ${profile(localAccount, localAccountIndex)} · $remoteLabel: ${profile(peerAccount, peerAccountIndex)}",
+                remoteSummary = peerDesc,
+            )
+        }
+        if (peerIsNew && !localIsNew) {
+            return SyncVerdict(
+                kind = VerdictKind.PEER_EMPTY,
+                badge = "UPLOAD READY",
+                title = "$remoteLabel empty",
+                detail = "Sync Now uploads your data.",
+                remoteSummary = peerDesc,
+            )
+        }
+        if (localIsNew && !peerIsNew) {
+            return SyncVerdict(
+                kind = VerdictKind.LOCAL_EMPTY,
+                badge = "DOWNLOAD READY",
+                title = "Backup from $peerName",
+                detail = "Sync Now downloads everything here.",
+                remoteSummary = peerDesc,
+            )
+        }
+        if (theirsTime > mineTime) {
+            return SyncVerdict(
+                kind = VerdictKind.PEER_NEWER,
+                badge = "UPDATE READY",
+                title = "$remoteLabel is newer · ${relative(theirsTime, now)}",
+                detail = "Latest from $peerName. Sync Now pulls updates.",
+                remoteSummary = peerDesc,
+            )
+        }
+        if (mineTime > theirsTime) {
+            return SyncVerdict(
+                kind = VerdictKind.LOCAL_NEWER,
+                badge = "LOCAL NEWER",
+                title = "This device is newer · ${relative(mineTime, now)}",
+                detail = "Sync Now uploads new changes.",
+                remoteSummary = peerDesc,
+            )
+        }
+        if (local != peer) {
+            return SyncVerdict(
+                kind = VerdictKind.DIFFERENT_CHANGES,
+                badge = "MERGE READY",
+                title = "Both sides changed",
+                detail = "Sync Now merges both sides.",
+                remoteSummary = peerDesc,
+            )
+        }
+        return SyncVerdict(
+            kind = VerdictKind.IN_SYNC,
+            badge = "IN SYNC",
+            title = "Up to date",
+            detail = if (mineTime > 0L) "Updated ${relative(mineTime, now)}." else "No watch data yet.",
+            remoteSummary = peerDesc,
+        )
+    }
 
     /** One line that says what is about to happen. */
     fun headline(): String = when {
@@ -164,12 +270,17 @@ data class SyncPreview(
             peerAccount = peer.account,
             localAccountIndex = local.accountIndex,
             peerAccountIndex = peer.accountIndex,
-            local = DeviceInventory(local.historyCount, local.bookmarkCount, local.plugins.size),
-            peer = DeviceInventory(peer.historyCount, peer.bookmarkCount, peer.plugins.size),
+            local = DeviceInventory(local.historyCount, local.bookmarkCount, local.plugins.size, local.watchedCount),
+            peer = DeviceInventory(peer.historyCount, peer.bookmarkCount, peer.plugins.size, peer.watchedCount),
             localNewestHistory = local.newestHistoryTime,
             peerNewestHistory = peer.newestHistoryTime,
             localNewestBookmark = local.newestBookmarkTime,
             peerNewestBookmark = peer.newestBookmarkTime,
+            knownDevices = (local.knownDevices + peer.knownDevices)
+                .groupBy { it.deviceId }
+                .mapValues { (_, list) -> list.maxByOrNull { it.lastSeenAt }!! }
+                .values
+                .sortedByDescending { it.lastSeenAt },
         )
 
         fun relative(time: Long, now: Long = System.currentTimeMillis()): String {
@@ -207,11 +318,55 @@ data class SyncPayload(
     val historyTombstones: List<Tombstone> = emptyList(),
     val bookmarkTombstones: List<Tombstone> = emptyList(),
     val warnings: List<String> = emptyList(),
+    val watchedCount: Int = 0,
+    val watchedEpisodes: List<WatchedEpisodeRecord> = emptyList(),
+    val episodeProgress: List<EpisodeProgressRecord> = emptyList(),
+    val watchedTombstones: List<Tombstone> = emptyList(),
+    val knownDevices: List<DeviceRecord> = emptyList(),
 ) {
+    /** Merges known device heartbeats cleanly without unbounded list growth (90-day TTL, max 20 devices). */
+    fun withMergedDevice(
+        localDevice: DeviceRecord,
+        remoteDevices: List<DeviceRecord> = emptyList(),
+        now: Long = System.currentTimeMillis(),
+    ): SyncPayload {
+        val cutoff = now - 90L * 24 * 60 * 60 * 1000
+        val merged = (knownDevices + remoteDevices)
+            .filter { it.deviceId.isNotBlank() && it.lastSeenAt >= cutoff }
+            .associateBy { it.deviceId }
+            .toMutableMap()
+        val existing = merged[localDevice.deviceId]
+        merged[localDevice.deviceId] = if (existing == null || localDevice.lastSeenAt >= existing.lastSeenAt) {
+            localDevice
+        } else {
+            existing
+        }
+        return copy(
+            knownDevices = merged.values
+                .sortedByDescending { it.lastSeenAt }
+                .take(20),
+        )
+    }
+
+    /** Repairs drift between header counts/timestamps and actual row lists. */
+    fun reconciledCounts(): SyncPayload = copy(
+        isNewDevice = history.isEmpty() && bookmarks.isEmpty() && plugins.isEmpty() &&
+            watchedEpisodes.isEmpty() && episodeProgress.isEmpty(),
+        historyCount = history.size,
+        bookmarkCount = bookmarks.size,
+        watchedCount = maxOf(watchedCount, watchedEpisodes.size),
+        newestHistoryTime = maxOf(newestHistoryTime, history.maxOfOrNull { it.updateTime } ?: 0L),
+        newestBookmarkTime = maxOf(newestBookmarkTime, bookmarks.maxOfOrNull { it.bookmarkedTime } ?: 0L),
+        warnings = emptyList(),
+    )
+
     /** Keeps only the sections the user asked to sync. */
     fun filtered(scope: SyncScope): SyncPayload = copy(
         history = if (scope.history) history else emptyList(),
         historyTombstones = if (scope.history) historyTombstones else emptyList(),
+        watchedEpisodes = if (scope.history) watchedEpisodes else emptyList(),
+        episodeProgress = if (scope.history) episodeProgress else emptyList(),
+        watchedTombstones = if (scope.history) watchedTombstones else emptyList(),
         bookmarks = if (scope.bookmarks) bookmarks else emptyList(),
         bookmarkTombstones = if (scope.bookmarks) bookmarkTombstones else emptyList(),
         plugins = if (scope.plugins) plugins else emptyList(),
@@ -232,11 +387,19 @@ data class MergePlan(
     val historyUpdated: Int,
     val bookmarksAdded: Int,
     val bookmarksUpdated: Int,
+    val watchedWrites: List<WatchedEpisodeRecord> = emptyList(),
+    val watchedDeletes: List<Int> = emptyList(),
+    val episodeProgressWrites: List<EpisodeProgressRecord> = emptyList(),
+    val watchedTombstonesToStore: List<Tombstone> = emptyList(),
+    val watchedAdded: Int = 0,
+    val progressUpdated: Int = 0,
 ) {
     val isEmpty: Boolean
         get() = historyWrites.isEmpty() && historyDeletes.isEmpty() &&
             bookmarkWrites.isEmpty() && bookmarkDeletes.isEmpty() &&
-            pluginsToInstall.isEmpty() && reposToAdd.isEmpty()
+            pluginsToInstall.isEmpty() && reposToAdd.isEmpty() &&
+            watchedWrites.isEmpty() && watchedDeletes.isEmpty() &&
+            episodeProgressWrites.isEmpty()
 }
 
 /**
@@ -334,6 +497,69 @@ object MergePlanner {
             .filter { it.isNotBlank() && it !in local.repos }
             .distinct()
 
+        val localWatched = local.watchedEpisodes.associateBy { it.id }
+        val localWatchedTombstones = local.watchedTombstones.associateBy { it.id }
+        val incomingWatched = remote.watchedEpisodes
+            .groupBy { it.id }
+            .mapValues { (_, rows) -> rows.maxByOrNull { it.updatedAt }!! }
+
+        val watchedWrites = mutableListOf<WatchedEpisodeRecord>()
+        var watchedAdded = 0
+        val writtenWatched = mutableSetOf<Int>()
+
+        incomingWatched.forEach { (id, record) ->
+            val remoteTomb = remote.watchedTombstones.firstOrNull { it.id == id }
+            if (remoteTomb != null && remoteTomb.time >= record.updatedAt) return@forEach
+
+            val localTomb = localWatchedTombstones[id]
+            if (localTomb != null && localTomb.time >= record.updatedAt) return@forEach
+
+            val mine = localWatched[id]
+            if (mine == null) {
+                watchedWrites += record
+                watchedAdded++
+                writtenWatched += id
+            } else if (record.updatedAt > mine.updatedAt) {
+                // Local is already marked Watched; store the newer timestamp without inflating counts.
+                watchedWrites += record
+                writtenWatched += id
+            }
+        }
+
+        val watchedDeletes = remote.watchedTombstones.mapNotNull { tomb ->
+            if (tomb.id in writtenWatched) return@mapNotNull null
+            val mine = localWatched[tomb.id] ?: return@mapNotNull null
+            if (mine.updatedAt <= tomb.time) tomb.id else null
+        }.distinct()
+
+        val keptWatched = localWatched.keys - watchedDeletes.toSet()
+        val watchedTombstonesToStore = remote.watchedTombstones.filter { it.id !in keptWatched }
+
+        val localProgress = local.episodeProgress.associateBy { it.episodeId }
+        val incomingProgress = remote.episodeProgress
+            .filter { it.duration >= 30_000L && it.position >= 0L }
+            .groupBy { it.episodeId }
+            .mapValues { (_, rows) ->
+                rows.maxByOrNull { it.position.toDouble() / it.duration.coerceAtLeast(1L) }!!
+            }
+
+        val episodeProgressWrites = mutableListOf<EpisodeProgressRecord>()
+        var progressUpdated = 0
+        incomingProgress.forEach { (epId, record) ->
+            val mine = localProgress[epId]
+            if (mine == null) {
+                episodeProgressWrites += record
+                progressUpdated++
+            } else {
+                val remoteFrac = record.position.toDouble() / record.duration.coerceAtLeast(1L)
+                val localFrac = mine.position.toDouble() / mine.duration.coerceAtLeast(1L)
+                if (remoteFrac > localFrac + 0.005) {
+                    episodeProgressWrites += record
+                    progressUpdated++
+                }
+            }
+        }
+
         return MergePlan(
             historyWrites = historyWrites,
             historyDeletes = historyDeletes,
@@ -347,6 +573,12 @@ object MergePlanner {
             historyUpdated = historyUpdated,
             bookmarksAdded = bookmarksAdded,
             bookmarksUpdated = bookmarksUpdated,
+            watchedWrites = watchedWrites,
+            watchedDeletes = watchedDeletes,
+            episodeProgressWrites = episodeProgressWrites,
+            watchedTombstonesToStore = watchedTombstonesToStore,
+            watchedAdded = watchedAdded,
+            progressUpdated = progressUpdated,
         )
     }
 }
@@ -367,7 +599,29 @@ data class SyncResult(
     val peerDevice: String? = null,
     val peerWasNew: Boolean = false,
     val errors: List<String> = emptyList(),
+    val watchedAdded: Int = 0,
+    val watchedDeleted: Int = 0,
+    val progressUpdated: Int = 0,
 ) {
+    val localChangeCount: Int
+        get() = historyAdded + historyUpdated + historyDeleted +
+            bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
+            pluginsInstalled + reposAdded + watchedAdded + watchedDeleted + progressUpdated
+
+    fun shortBannerText(): String {
+        if (!ok) return "Sync paused · Check DeviceSync"
+        val parts = buildList {
+            val hist = historyAdded + historyUpdated + historyDeleted
+            if (hist > 0) add("$hist history")
+            val bmk = bookmarksAdded + bookmarksUpdated + bookmarksDeleted
+            if (bmk > 0) add("$bmk bookmark${if (bmk == 1) "" else "s"}")
+            val wat = watchedAdded + watchedDeleted
+            if (wat > 0) add("$wat watched")
+            if (pluginsInstalled > 0) add("$pluginsInstalled plugin${if (pluginsInstalled == 1) "" else "s"}")
+        }
+        return if (parts.isEmpty()) "Cloud in sync" else "Synced · ${parts.joinToString(", ")}"
+    }
+
     fun summary(): String {
         if (!ok) return message ?: "Sync failed."
 
@@ -382,6 +636,15 @@ data class SyncResult(
             lines += "History: $historyAdded new, $historyUpdated updated, $historyDeleted removed"
         }
 
+        val watched = watchedAdded + watchedDeleted
+        if (watched > 0) {
+            lines += "Watched episodes: $watchedAdded marked, $watchedDeleted unmarked"
+        }
+
+        if (progressUpdated > 0) {
+            lines += "Episode progress: $progressUpdated updated"
+        }
+
         val bookmarks = bookmarksAdded + bookmarksUpdated + bookmarksDeleted
         if (bookmarks > 0) {
             lines += "Bookmarks: $bookmarksAdded new, $bookmarksUpdated updated, $bookmarksDeleted removed"
@@ -391,7 +654,11 @@ data class SyncResult(
         if (pluginsSent > 0) lines += "Plugins sent: $pluginsSent"
         if (reposAdded > 0) lines += "Repositories added: $reposAdded"
 
-        if (lines.isEmpty()) lines += "Already up to date."
+        if (!message.isNullOrBlank()) {
+            lines.add(0, message)
+        } else if (lines.isEmpty()) {
+            lines += "Already up to date."
+        }
 
         lines += "Finished in " + String.format(Locale.US, "%.1f", durationMs / 1000.0) + "s"
 
@@ -437,6 +704,9 @@ object SyncWire {
         append("accountIndex=").append(payload.accountIndex).append('\n')
         append("ih=").append(payload.historyCount).append('\n')
         append("ib=").append(payload.bookmarkCount).append('\n')
+        if (payload.watchedCount > 0) {
+            append("iw=").append(payload.watchedCount).append('\n')
+        }
         append("nht=").append(payload.newestHistoryTime).append('\n')
         append("nbt=").append(payload.newestBookmarkTime).append('\n')
 
@@ -497,69 +767,159 @@ object SyncWire {
         payload.bookmarkTombstones.forEach { tomb ->
             append("TB|").append(tomb.id).append('|').append(tomb.time).append('\n')
         }
+
+        payload.watchedEpisodes.forEach { row ->
+            append("WE|").append(row.id).append('|').append(row.updatedAt).append('\n')
+        }
+
+        payload.episodeProgress.forEach { row ->
+            append("EP|").append(row.episodeId).append('|').append(row.position).append('|').append(row.duration).append('\n')
+        }
+
+        payload.watchedTombstones.forEach { tomb ->
+            append("TW|").append(tomb.id).append('|').append(tomb.time).append('\n')
+        }
+
+        payload.knownDevices.forEach { dev ->
+            append("D")
+            append('|').append(escape(dev.deviceId))
+            append('|').append(escape(dev.deviceName))
+            append('|').append(dev.accountIndex)
+            append('|').append(escape(dev.accountName))
+            append('|').append(dev.lastSeenAt)
+            append('\n')
+        }
     }
 
     /** Returns null when the text is not a DeviceSync payload at all. */
-    fun decode(text: String): SyncPayload? {
+    fun decode(text: String): SyncPayload? = decodeInternal(text, requireHeader = true, fallbackAccountIndex = -1)
+
+    /**
+     * Best-effort recovery parser for corrupted or truncated `.ds1` backups whose header
+     * line was damaged. Extracts every valid record so merge rules can heal the database.
+     */
+    fun decodeLenient(text: String, fallbackAccountIndex: Int = -1): SyncPayload? =
+        decode(text) ?: decodeInternal(text, requireHeader = false, fallbackAccountIndex = fallbackAccountIndex)
+
+    private fun decodeInternal(
+        text: String,
+        requireHeader: Boolean,
+        fallbackAccountIndex: Int,
+    ): SyncPayload? {
         val lines = text.lineSequence()
             .map { it.trimEnd('\r') }
             .filter { it.isNotBlank() }
             .toList()
 
-        if (lines.isEmpty() || lines.first() != HEADER) return null
+        if (lines.isEmpty()) return null
+        val hasHeader = lines.first() == HEADER
+        if (requireHeader && !hasHeader) return null
 
         var device = "device"
         var isNew = false
         var account = ""
-        var accountIndex = -1
+        var accountIndex = fallbackAccountIndex
         var historyCount = 0
         var bookmarkCount = 0
+        var watchedCount = 0
         var newestHistoryTime = 0L
         var newestBookmarkTime = 0L
+        var parsedValidRecordOrMeta = false
         val history = mutableListOf<HistoryRecord>()
         val bookmarks = mutableListOf<BookmarkRecord>()
         val plugins = mutableListOf<PluginRecord>()
         val repos = mutableListOf<String>()
         val historyTombstones = mutableListOf<Tombstone>()
         val bookmarkTombstones = mutableListOf<Tombstone>()
+        val watchedEpisodes = mutableListOf<WatchedEpisodeRecord>()
+        val episodeProgress = mutableListOf<EpisodeProgressRecord>()
+        val watchedTombstones = mutableListOf<Tombstone>()
+        val knownDevices = mutableListOf<DeviceRecord>()
         val warnings = mutableListOf<String>()
+        if (!hasHeader) warnings += "Missing header; recovered valid rows."
 
-        lines.drop(1).forEach { line ->
+        val bodyLines = if (hasHeader) lines.drop(1) else lines
+        bodyLines.forEach { line ->
             when {
-                line.startsWith("device=") -> device = unescape(line.substringAfter('='))
+                line.startsWith("device=") -> {
+                    device = unescape(line.substringAfter('='))
+                    parsedValidRecordOrMeta = true
+                }
                 line.startsWith("new=") -> isNew = line.substringAfter('=') == "1"
-                line.startsWith("account=") -> account = unescape(line.substringAfter('='))
-                line.startsWith("accountIndex=") -> accountIndex = line.substringAfter('=').toIntOrNull() ?: -1
+                line.startsWith("account=") -> {
+                    account = unescape(line.substringAfter('='))
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("accountIndex=") -> {
+                    accountIndex = line.substringAfter('=').toIntOrNull() ?: fallbackAccountIndex
+                }
                 line.startsWith("ih=") -> historyCount = line.substringAfter('=').toIntOrNull() ?: 0
                 line.startsWith("ib=") -> bookmarkCount = line.substringAfter('=').toIntOrNull() ?: 0
+                line.startsWith("iw=") -> watchedCount = line.substringAfter('=').toIntOrNull() ?: 0
                 line.startsWith("nht=") -> newestHistoryTime = line.substringAfter('=').toLongOrNull() ?: 0L
                 line.startsWith("nbt=") -> newestBookmarkTime = line.substringAfter('=').toLongOrNull() ?: 0L
                 line.startsWith("H|") -> {
                     val parsed = decodeHistory(line)
                     if (parsed == null) warnings += "Skipped a malformed history row."
-                    else history += parsed
+                    else {
+                        history += parsed
+                        parsedValidRecordOrMeta = true
+                    }
                 }
                 line.startsWith("B|") -> {
                     val parsed = decodeBookmark(line)
                     if (parsed == null) warnings += "Skipped a malformed bookmark row."
-                    else bookmarks += parsed
+                    else {
+                        bookmarks += parsed
+                        parsedValidRecordOrMeta = true
+                    }
                 }
                 line.startsWith("P|") -> {
                     val parsed = decodePlugin(line)
                     if (parsed == null) warnings += "Skipped a malformed plugin row."
-                    else plugins += parsed
+                    else {
+                        plugins += parsed
+                        parsedValidRecordOrMeta = true
+                    }
                 }
                 line.startsWith("R|") -> {
                     val url = unescape(line.substringAfter('|'))
-                    if (url.isNotBlank()) repos += url
+                    if (url.isNotBlank()) {
+                        repos += url
+                        parsedValidRecordOrMeta = true
+                    }
                 }
-                line.startsWith("TH|") -> decodeTombstone(line)?.let { historyTombstones += it }
-                line.startsWith("TB|") -> decodeTombstone(line)?.let { bookmarkTombstones += it }
+                line.startsWith("TH|") -> decodeTombstone(line)?.let {
+                    historyTombstones += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("TB|") -> decodeTombstone(line)?.let {
+                    bookmarkTombstones += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("WE|") -> decodeTombstone(line)?.let {
+                    watchedEpisodes += WatchedEpisodeRecord(it.id, it.time)
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("EP|") -> decodeEpisodeProgress(line)?.let {
+                    episodeProgress += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("TW|") -> decodeTombstone(line)?.let {
+                    watchedTombstones += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("D|") -> decodeDevice(line)?.let {
+                    knownDevices += it
+                    parsedValidRecordOrMeta = true
+                }
                 else -> warnings += "Skipped an unknown row."
             }
         }
 
-        return SyncPayload(
+        if (!hasHeader && !parsedValidRecordOrMeta) return null
+
+        val raw = SyncPayload(
             device = device,
             isNewDevice = isNew,
             account = account,
@@ -575,7 +935,13 @@ object SyncWire {
             historyTombstones = historyTombstones,
             bookmarkTombstones = bookmarkTombstones,
             warnings = warnings,
+            watchedCount = watchedCount,
+            watchedEpisodes = watchedEpisodes,
+            episodeProgress = episodeProgress,
+            watchedTombstones = watchedTombstones,
+            knownDevices = knownDevices,
         )
+        return if (hasHeader) raw else raw.reconciledCounts().copy(warnings = warnings)
     }
 
     private fun decodeHistory(line: String): HistoryRecord? {
@@ -644,6 +1010,30 @@ object SyncWire {
         val id = f[1].toIntOrNull() ?: return null
         val time = f[2].toLongOrNull() ?: return null
         return Tombstone(id, time)
+    }
+
+    private fun decodeEpisodeProgress(line: String): EpisodeProgressRecord? {
+        val f = line.split('|')
+        if (f.size < 4) return null
+        val episodeId = f[1].toIntOrNull() ?: return null
+        val position = f[2].toLongOrNull() ?: return null
+        val duration = f[3].toLongOrNull() ?: return null
+        return EpisodeProgressRecord(episodeId, position, duration)
+    }
+
+    private fun decodeDevice(line: String): DeviceRecord? {
+        val f = line.split('|')
+        if (f.size < 6) return null
+        val deviceId = unescape(f[1]).takeIf { it.isNotBlank() } ?: return null
+        val accountIndex = f[3].toIntOrNull() ?: -1
+        val lastSeenAt = f[5].toLongOrNull() ?: return null
+        return DeviceRecord(
+            deviceId = deviceId,
+            deviceName = unescape(f[2]),
+            accountIndex = accountIndex,
+            accountName = unescape(f[4]),
+            lastSeenAt = lastSeenAt,
+        )
     }
 
     fun escape(value: String?): String {

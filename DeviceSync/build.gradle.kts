@@ -1,10 +1,22 @@
+import java.util.Properties
+
 plugins {
     // Kotlin 2.1.0 bundles the Compose compiler at the same version.
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.0"
 }
 
+val localProps = Properties().apply {
+    val propsFile = rootProject.file("local.properties")
+    if (propsFile.isFile) propsFile.inputStream().use { load(it) }
+}
+val githubClientId = (
+    System.getenv("DEVICESYNC_GITHUB_CLIENT_ID")?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty("DEVICESYNC_GITHUB_CLIENT_ID")
+    )?.trim().orEmpty()
+val escapedClientId = githubClientId.replace("\\", "\\\\").replace("\"", "\\\"")
+
 // Integer version. Bump on every change that must reach a device.
-version = 11
+version = 21
 
 android {
     namespace = "com.devicesync"
@@ -18,6 +30,7 @@ android {
         // Generated from the same value that stamps manifest.json, so the
         // diagnostic dialog reports exactly which build is installed.
         buildConfigField("int", "PLUGIN_VERSION", "${project.version}")
+        buildConfigField("String", "GITHUB_CLIENT_ID", "\"$escapedClientId\"")
     }
 
     testOptions {

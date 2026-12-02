@@ -2,7 +2,13 @@ package com.devicesync
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
@@ -12,9 +18,11 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 /**
  * Classic-view version of the sync screen. It is used when Compose cannot be
@@ -68,6 +76,7 @@ class ClassicSyncScreen(private val activity: Activity) {
             else -> {
                 layout.addView(button("Host this device") { startHosting() })
                 layout.addView(button("Join a device") { showJoin() })
+                layout.addView(button("Cloud Sync (GitHub)") { showCloud() })
             }
         }
 
@@ -256,6 +265,195 @@ class ClassicSyncScreen(private val activity: Activity) {
         val layout = container()
         layout.addView(title("Device Sync"))
         layout.addView(body(message))
+        layout.addView(button("Back") { showHome() })
+        replace(layout)
+    }
+
+    private fun showCloud() {
+        val account = GitHubSync.accountState(activity)
+        val layout = container()
+        layout.addView(title("Cloud Sync (GitHub)"))
+
+        if (!account.signedIn) {
+            layout.addView(
+                body(
+                    "Privacy & Setup Guide:\n" +
+                        "- Stored only in one private repo (${GitHubSync.REPO_NAME}) inside your own GitHub account.\n" +
+                        "- Quick Login shows a code + QR for phone/TV. If busy, use Create GitHub Token below."
+                )
+            )
+            val status = body("")
+            layout.addView(status)
+
+            val qrView = ImageView(activity).apply {
+                visibility = View.GONE
+                val pad = (8 * activity.resources.displayMetrics.density).toInt()
+                setPadding(pad, pad, pad, pad)
+                setBackgroundColor(Color.WHITE)
+            }
+            layout.addView(qrView)
+
+            val openAuthBtn = button("Open GitHub & copy code") {}.apply {
+                visibility = View.GONE
+            }
+            layout.addView(openAuthBtn)
+
+            layout.addView(button("Quick GitHub Sign-in (Code / QR)") {
+                status.text = "Requesting code..."
+                Thread {
+                    val res = GitHubSync.startDeviceFlow()
+                    activity.runOnUiThread {
+                        res.fold(
+                            onSuccess = { flow ->
+                                val targetUrl = flow.verificationUriComplete ?: flow.verificationUri
+                                status.text = "Enter ${flow.userCode} at ${flow.verificationUri} (or scan QR below)"
+                                runCatching { qrView.setImageBitmap(QrCode.toBitmap(targetUrl, moduleScale = 7, quietModules = 3)) }
+                                    .onSuccess { qrView.visibility = View.VISIBLE }
+                                openAuthBtn.visibility = View.VISIBLE
+                                openAuthBtn.setOnClickListener {
+                                    runCatching {
+                                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("GitHub code", flow.userCode))
+                                        Toast.makeText(activity, "Code ${flow.userCode} copied", Toast.LENGTH_SHORT).show()
+                                    }
+                                    runCatching {
+                                        activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                                    }
+                                }
+                                Thread {
+                                    var interval = flow.intervalSeconds
+                                    val deadline = System.currentTimeMillis() + flow.expiresInSeconds * 1000L
+                                    while (System.currentTimeMillis() < deadline) {
+                                        Thread.sleep(interval * 1000L)
+                                        when (val poll = GitHubSync.pollDeviceFlow(activity, flow)) {
+                                            is GitHubSync.AuthPollResult.Authorized -> {
+                                                activity.runOnUiThread { showCloud() }
+                                                return@Thread
+                                            }
+                                            is GitHubSync.AuthPollResult.SlowDown -> interval = poll.intervalSeconds
+                                            is GitHubSync.AuthPollResult.Failed -> {
+                                                activity.runOnUiThread { status.text = poll.reason }
+                                                return@Thread
+                                            }
+                                            is GitHubSync.AuthPollResult.Pending -> Unit
+                                        }
+                                    }
+                                }.apply { isDaemon = true }.start()
+                            },
+                            onFailure = { status.text = it.message ?: "Failed to start login" },
+                        )
+                    }
+                }.apply { isDaemon = true }.start()
+            })
+
+            layout.addView(button("Open GitHub to create token (Unlimited)") {
+                runCatching {
+                    qrView.setImageBitmap(QrCode.toBitmap(GitHubSync.PAT_NEW_URL, moduleScale = 6, quietModules = 3))
+                    qrView.visibility = View.VISIBLE
+                }
+                val opened = runCatching {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GitHubSync.PAT_NEW_URL)))
+                    true
+                }.getOrDefault(false)
+                if (!opened) {
+                    status.text = "Scan the QR code on your phone to create a token with 'repo' scope."
+                }
+            })
+
+            val patInput = EditText(activity).apply {
+                hint = "Paste ghp_... or github_pat_... token"
+                textSize = 14f
+            }
+            layout.addView(patInput)
+            layout.addView(button("Save token") {
+                val raw = patInput.text.toString().trim()
+                if (raw.isBlank()) return@button
+                status.text = "Verifying token..."
+                Thread {
+                    val res = GitHubSync.verifyAndSaveToken(activity, raw)
+                    activity.runOnUiThread {
+                        when (res) {
+                            is GitHubSync.AuthPollResult.Authorized -> showCloud()
+                            is GitHubSync.AuthPollResult.Failed -> status.text = res.reason
+                            else -> Unit
+                        }
+                    }
+                }.apply { isDaemon = true }.start()
+            })
+            layout.addView(button("Back") { showHome() })
+            replace(layout)
+            return
+        }
+
+        layout.addView(body("Signed in as @${account.username} (${account.repoFullName ?: GitHubSync.REPO_NAME})"))
+        val autoBox = checkBox("Auto-sync in background", account.autoSync).apply {
+            setOnCheckedChangeListener { _, checked -> GitHubSync.setAutoSync(activity, checked) }
+        }
+        val autoPluginsBox = checkBox("Auto-sync plugins and repos", account.autoSyncPlugins).apply {
+            setOnCheckedChangeListener { _, checked -> GitHubSync.setAutoSyncPlugins(activity, checked) }
+        }
+        val pluginsBox = checkBox("Plugins and repositories", true)
+        val historyBox = checkBox("Watch history", true)
+        val bookmarksBox = checkBox("Bookmarks", true)
+        layout.addView(autoBox)
+        layout.addView(autoPluginsBox)
+        layout.addView(pluginsBox)
+        layout.addView(historyBox)
+        layout.addView(bookmarksBox)
+
+        val statusView = body("Checking cloud snapshot...")
+        layout.addView(statusView)
+
+        fun loadClassicPreview() {
+            statusView.text = "Checking cloud snapshot..."
+            Thread {
+                val res = GitHubSync.fetchPreview(activity)
+                activity.runOnUiThread {
+                    val preview = res.getOrNull()
+                    statusView.text = when {
+                        res.isFailure -> res.exceptionOrNull()?.message ?: "Could not reach GitHub."
+                        preview == null -> "No cloud data found yet for this profile."
+                        else -> preview.verdict("Cloud").let { v -> "${v.title} — ${v.remoteSummary}" }
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+        }
+        loadClassicPreview()
+
+        fun runClassicSync(direction: GitHubSync.SyncDirection) {
+            val scope = SyncScope(pluginsBox.isChecked, historyBox.isChecked, bookmarksBox.isChecked)
+            if (!scope.any) {
+                statusView.text = "Pick at least one thing to sync."
+                return
+            }
+            statusView.text = when (direction) {
+                GitHubSync.SyncDirection.PULL_ONLY -> "Pulling from GitHub..."
+                GitHubSync.SyncDirection.PUSH_ONLY -> "Pushing to GitHub..."
+                GitHubSync.SyncDirection.BOTH -> "Syncing with GitHub..."
+            }
+            Thread {
+                val res = GitHubSync.syncNow(
+                    context = activity,
+                    activity = activity,
+                    scope = scope,
+                    isBackground = false,
+                    direction = direction,
+                ) { msg, _ ->
+                    activity.runOnUiThread { statusView.text = msg }
+                }
+                activity.runOnUiThread { statusView.text = res.summary() }
+            }.apply { isDaemon = true }.start()
+        }
+
+        layout.addView(button("Refresh cloud status") { loadClassicPreview() })
+        layout.addView(button("Sync Now") { runClassicSync(GitHubSync.SyncDirection.BOTH) })
+        layout.addView(button("Download from Cloud") { runClassicSync(GitHubSync.SyncDirection.PULL_ONLY) })
+        layout.addView(button("Upload to Cloud") { runClassicSync(GitHubSync.SyncDirection.PUSH_ONLY) })
+
+        layout.addView(button("Sign out") {
+            GitHubSync.signOut(activity)
+            showCloud()
+        })
         layout.addView(button("Back") { showHome() })
         replace(layout)
     }

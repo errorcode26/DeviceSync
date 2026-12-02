@@ -382,4 +382,152 @@ class SyncMergeTest {
         assertFalse(summary.contains("- err 7"))
         assertTrue(summary.contains("- and 2 more"))
     }
+
+    @Test
+    fun `wire round trip keeps watched episodes progress and tombstones`() {
+        val payload = SyncPayload(
+            device = "Tablet",
+            watchedCount = 2,
+            watchedEpisodes = listOf(
+                WatchedEpisodeRecord(101, 5000L),
+                WatchedEpisodeRecord(102, 6000L),
+            ),
+            episodeProgress = listOf(
+                EpisodeProgressRecord(103, position = 950_000L, duration = 1_000_000L),
+            ),
+            watchedTombstones = listOf(Tombstone(99, 4500L)),
+        )
+
+        val decoded = SyncWire.decode(SyncWire.encode(payload))
+
+        assertNotNull(decoded)
+        assertEquals(payload, decoded)
+    }
+
+    @Test
+    fun `merge pulls new watched episodes and episode progress`() {
+        val local = SyncPayload(
+            watchedEpisodes = listOf(WatchedEpisodeRecord(101, 1000L)),
+            episodeProgress = listOf(EpisodeProgressRecord(201, 100_000L, 1_000_000L)),
+        )
+        val remote = SyncPayload(
+            watchedEpisodes = listOf(
+                WatchedEpisodeRecord(101, 1000L),
+                WatchedEpisodeRecord(102, 2000L),
+            ),
+            episodeProgress = listOf(
+                EpisodeProgressRecord(201, 950_000L, 1_000_000L),
+                EpisodeProgressRecord(202, 400_000L, 1_000_000L),
+            ),
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf(WatchedEpisodeRecord(102, 2000L)), plan.watchedWrites)
+        assertEquals(1, plan.watchedAdded)
+        assertEquals(emptyList<Int>(), plan.watchedDeletes)
+        assertEquals(2, plan.episodeProgressWrites.size)
+        assertEquals(2, plan.progressUpdated)
+    }
+
+    @Test
+    fun `merge deletes unmarked watched episodes unless re-marked newer`() {
+        val local = SyncPayload(
+            watchedEpisodes = listOf(
+                WatchedEpisodeRecord(101, 1000L),
+                WatchedEpisodeRecord(102, 5000L),
+            ),
+        )
+        val remote = SyncPayload(
+            watchedTombstones = listOf(
+                Tombstone(101, 2000L),
+                Tombstone(102, 2000L),
+            ),
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf(101), plan.watchedDeletes)
+        assertFalse(102 in plan.watchedDeletes)
+    }
+
+    @Test
+    fun `merge respects local watched tombstone against older remote record`() {
+        val local = SyncPayload(
+            watchedTombstones = listOf(Tombstone(101, 3000L)),
+        )
+        val remote = SyncPayload(
+            watchedEpisodes = listOf(
+                WatchedEpisodeRecord(101, 1000L),
+                WatchedEpisodeRecord(102, 4000L),
+            ),
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        assertEquals(listOf(WatchedEpisodeRecord(102, 4000L)), plan.watchedWrites)
+    }
+
+    @Test
+    fun `summary reports watched episodes and episode progress`() {
+        val summary = SyncResult(
+            ok = true,
+            watchedAdded = 4,
+            watchedDeleted = 1,
+            progressUpdated = 3,
+            durationMs = 400L,
+        ).summary()
+
+        assertTrue(summary.contains("Watched episodes: 4 marked, 1 unmarked"))
+        assertTrue(summary.contains("Episode progress: 3 updated"))
+    }
+
+    @Test
+    fun `preview verdict detects newest side mismatch and in-sync state cleanly`() {
+        val mismatch = SyncPreview.from(
+            SyncPayload(device = "Phone", accountIndex = 0, historyCount = 1),
+            SyncPayload(device = "TV", accountIndex = 1, historyCount = 1),
+        ).verdict("Cloud", now = 10_000L)
+        assertEquals(VerdictKind.PROFILE_MISMATCH, mismatch.kind)
+
+        val cloudNewer = SyncPreview.from(
+            SyncPayload(device = "Phone", accountIndex = 0, historyCount = 1, newestHistoryTime = 2_000L),
+            SyncPayload(device = "TV", accountIndex = 0, historyCount = 2, newestHistoryTime = 9_000L),
+        ).verdict("Cloud", now = 10_000L)
+        assertEquals(VerdictKind.PEER_NEWER, cloudNewer.kind)
+        assertTrue(cloudNewer.title.contains("Cloud is newer"))
+
+        val localNewer = SyncPreview.from(
+            SyncPayload(device = "Phone", accountIndex = 0, historyCount = 2, newestHistoryTime = 9_500L),
+            SyncPayload(device = "TV", accountIndex = 0, historyCount = 1, newestHistoryTime = 2_000L),
+        ).verdict("Cloud", now = 10_000L)
+        assertEquals(VerdictKind.LOCAL_NEWER, localNewer.kind)
+
+        val localEmpty = SyncPreview.from(
+            SyncPayload(device = "Phone", accountIndex = 0, historyCount = 0),
+            SyncPayload(device = "TV", accountIndex = 0, historyCount = 2, plugins = listOf(plugin("Ext", 1))),
+        ).verdict("Cloud", now = 10_000L)
+        assertEquals(VerdictKind.LOCAL_EMPTY, localEmpty.kind)
+
+        val inSync = SyncPreview.from(
+            SyncPayload(device = "Phone", accountIndex = 0, historyCount = 1, newestHistoryTime = 5_000L),
+            SyncPayload(device = "TV", accountIndex = 0, historyCount = 1, newestHistoryTime = 5_000L),
+        ).verdict("Cloud", now = 10_000L)
+        assertEquals(VerdictKind.IN_SYNC, inSync.kind)
+    }
+
+    @Test
+    fun `re-adding bookmark after prior deletion revives item on both devices cleanly`() {
+        val remoteAfterReadd = SyncPayload(
+            bookmarks = listOf(bookmark(77, bookmarkedTime = 9_000L)),
+        )
+        val localWithOlderDelete = SyncPayload(
+            bookmarkTombstones = listOf(Tombstone(77, time = 5_000L)),
+        )
+
+        // Newer addition (9000) arrives cleanly over older local deletion (5000).
+        val plan = MergePlanner.plan(localWithOlderDelete, remoteAfterReadd)
+        assertEquals(1, plan.bookmarksAdded)
+        assertEquals(77, plan.bookmarkWrites.single().id)
+    }
 }

@@ -14,13 +14,52 @@ import java.net.URLEncoder
  */
 object SyncEngine {
 
-    /** Turns items that vanished since the last sync into tombstones. */
-    fun prepareLocal(ledger: SyncLedger, now: Long = System.currentTimeMillis()) {
-        val deletedHistory = ledger.knownHistory() - SyncData.historyIds()
-        if (deletedHistory.isNotEmpty()) ledger.addHistoryTombstones(deletedHistory, now)
+    /** Turns items that vanished since the last sync into tombstones and timestamps newly watched episodes. */
+    fun prepareLocal(
+        ledger: SyncLedger,
+        now: Long = System.currentTimeMillis(),
+        currentHistoryIds: Set<Int>? = SyncData.historyIdsOrNull(),
+        currentBookmarkIds: Set<Int>? = SyncData.bookmarkIdsOrNull(),
+        currentWatchedIds: Set<Int>? = SyncData.watchedEpisodeIdsOrNull(),
+    ) {
+        if (currentHistoryIds != null) {
+            val deletedHistory = ledger.knownHistory() - currentHistoryIds
+            if (deletedHistory.isNotEmpty()) ledger.addHistoryTombstones(deletedHistory, now)
+        }
 
-        val deletedBookmarks = ledger.knownBookmarks() - SyncData.bookmarkIds()
-        if (deletedBookmarks.isNotEmpty()) ledger.addBookmarkTombstones(deletedBookmarks, now)
+        if (currentBookmarkIds != null) {
+            val deletedBookmarks = ledger.knownBookmarks() - currentBookmarkIds
+            if (deletedBookmarks.isNotEmpty()) ledger.addBookmarkTombstones(deletedBookmarks, now)
+        }
+
+        if (currentWatchedIds != null) {
+            val knownWatched = ledger.watchedTimes().toMutableMap()
+            val unmarkedWatched = knownWatched.keys - currentWatchedIds
+            if (unmarkedWatched.isNotEmpty()) {
+                ledger.addWatchedTombstones(unmarkedWatched, now)
+                unmarkedWatched.forEach { knownWatched.remove(it) }
+            }
+            val newlyMarkedWatched = currentWatchedIds - knownWatched.keys
+            if (newlyMarkedWatched.isNotEmpty()) {
+                newlyMarkedWatched.forEach { knownWatched[it] = now }
+                ledger.removeWatchedTombstones(newlyMarkedWatched)
+            }
+            if (unmarkedWatched.isNotEmpty() || newlyMarkedWatched.isNotEmpty()) {
+                ledger.setWatchedTimes(knownWatched)
+            }
+        }
+    }
+
+    /** Persists merge tombstones and updates known IDs/timestamps after applying [plan]. */
+    fun commitMerge(ledger: SyncLedger, plan: MergePlan) {
+        ledger.storeHistoryTombstones(plan.historyTombstonesToStore)
+        ledger.storeBookmarkTombstones(plan.bookmarkTombstonesToStore)
+        ledger.recordWatched(plan.watchedWrites)
+        ledger.forgetWatched(plan.watchedDeletes)
+        ledger.storeWatchedTombstones(plan.watchedTombstonesToStore)
+        val historyIds = SyncData.historyIdsOrNull() ?: ledger.knownHistory()
+        val bookmarkIds = SyncData.bookmarkIdsOrNull() ?: ledger.knownBookmarks()
+        ledger.commit(historyIds, bookmarkIds)
     }
 
     fun syncAsGuest(
@@ -80,6 +119,7 @@ object SyncEngine {
                         0.15f + 0.35f * index / total,
                     )
                     try {
+                        SyncData.preparePluginTarget(activity, remote.internalName, remote.repositoryUrl)
                         val url = "http://$host:$port/sync/plugin" +
                             "?token=$token&name=${encode(remote.internalName)}"
                         val ok = runBlocking {
@@ -130,6 +170,9 @@ object SyncEngine {
             var historyUpdated = 0
             var bookmarksAdded = 0
             var bookmarksUpdated = 0
+            var watchedAdded = 0
+            var watchedDeleted = 0
+            var progressUpdated = 0
 
             // One round trip carries data and repositories, even for a plugins-only sync.
             if (scope.any) {
@@ -156,6 +199,9 @@ object SyncEngine {
                 bookmarksAdded = plan.bookmarksAdded
                 bookmarksUpdated = plan.bookmarksUpdated
                 bookmarksDeleted = outcome.bookmarksDeleted
+                watchedAdded = plan.watchedAdded
+                watchedDeleted = outcome.watchedDeleted
+                progressUpdated = outcome.progressWritten
 
                 errors += outcome.errors
                 errors += remote.warnings.take(5)
@@ -164,11 +210,10 @@ object SyncEngine {
                 reposAdded = repoResult.first
                 errors += repoResult.second
 
-                ledger.storeHistoryTombstones(plan.historyTombstonesToStore)
-                ledger.storeBookmarkTombstones(plan.bookmarkTombstonesToStore)
+                commitMerge(ledger, plan)
+            } else {
+                ledger.commit(SyncData.historyIds(), SyncData.bookmarkIds())
             }
-
-            ledger.commit(SyncData.historyIds(), SyncData.bookmarkIds())
 
             onProgress("Finishing...", 0.97f)
 
@@ -187,6 +232,9 @@ object SyncEngine {
                 peerDevice = manifest.device,
                 peerWasNew = manifest.isNewDevice,
                 errors = errors,
+                watchedAdded = watchedAdded,
+                watchedDeleted = watchedDeleted,
+                progressUpdated = progressUpdated,
             )
         } catch (t: Throwable) {
             return fail("Sync stopped: ${t.message ?: t.javaClass.simpleName}")
@@ -225,9 +273,7 @@ object SyncEngine {
 
             val repoResult = SyncData.addRepositories(plan.reposToAdd)
 
-            ledger.storeHistoryTombstones(plan.historyTombstonesToStore)
-            ledger.storeBookmarkTombstones(plan.bookmarkTombstonesToStore)
-            ledger.commit(SyncData.historyIds(), SyncData.bookmarkIds())
+            commitMerge(ledger, plan)
 
             val errors = buildList {
                 addAll(outcome.errors)
@@ -248,6 +294,9 @@ object SyncEngine {
                 peerDevice = incoming.device,
                 peerWasNew = incoming.isNewDevice,
                 errors = errors,
+                watchedAdded = plan.watchedAdded,
+                watchedDeleted = outcome.watchedDeleted,
+                progressUpdated = outcome.progressWritten,
             )
 
             onProgress("Sending this device's data back...", 0.9f)

@@ -279,6 +279,7 @@ object SyncSession {
             history = payload.historyCount,
             bookmarks = payload.bookmarkCount,
             plugins = payload.plugins.size,
+            watched = payload.watchedCount,
         )
     }
 

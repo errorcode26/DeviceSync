@@ -42,9 +42,13 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run unit tests
+        env:
+          DEVICESYNC_GITHUB_CLIENT_ID: ${{ secrets.DEVICESYNC_GITHUB_CLIENT_ID }}
         run: ./gradlew :DeviceSync:testDebugUnitTest
 
       - name: Build DeviceSync.cs3 and plugins.json
+        env:
+          DEVICESYNC_GITHUB_CLIENT_ID: ${{ secrets.DEVICESYNC_GITHUB_CLIENT_ID }}
         run: ./gradlew makePluginsJson
 
       - name: Publish builds branch
