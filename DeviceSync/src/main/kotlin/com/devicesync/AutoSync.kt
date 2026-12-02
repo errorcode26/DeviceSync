@@ -10,6 +10,7 @@ import android.os.Looper
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.plugins.PLUGINS_KEY
+import com.lagradost.cloudstream3.plugins.PLUGINS_KEY_LOCAL
 import com.lagradost.cloudstream3.ui.settings.extensions.REPOSITORIES_KEY
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.PREFERENCES_NAME
@@ -178,7 +179,7 @@ object AutoSync {
                 key.contains("/$VIDEO_POS_DUR/") -> {
                     onLocalMutation(isDiscreteAction = false)
                 }
-                (key == PLUGINS_KEY || key == REPOSITORIES_KEY) &&
+                (key == PLUGINS_KEY || key == PLUGINS_KEY_LOCAL || key == REPOSITORIES_KEY) &&
                     GitHubSync.isAutoSyncPluginsEnabled(appCtx) -> {
                     onLocalMutation(isDiscreteAction = true)
                 }

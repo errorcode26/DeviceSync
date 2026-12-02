@@ -567,4 +567,57 @@ class SyncCloudTest {
         )
         assertEquals(listOf("h-3f8aa1129c", "h-9c12bb34ee"), cleaned.knownDevices.map { it.deviceId })
     }
+
+    @Test
+    fun `buildOutgoingPayload preserves remote plugin and repo tombstones when plugins scope is unchecked`() {
+        val remoteTomb = KeyTombstone("DisabledPlugin", 9_000L)
+        val remoteRepoTomb = KeyTombstone("https://example.test/old/repo.json", 9_500L)
+        val remotePayload = SyncPayload(
+            repos = listOf("https://example.test/remote/repo.json"),
+            repoUpdatedAt = mapOf("https://example.test/remote/repo.json" to 4_000L),
+            pluginTombstones = listOf(remoteTomb),
+            repoTombstones = listOf(remoteRepoTomb),
+        )
+        val mergedLocal = SyncPayload(
+            history = listOf(),
+            pluginTombstones = emptyList(),
+            repoTombstones = emptyList(),
+            repoUpdatedAt = emptyMap(),
+        )
+
+        val partialOut = GitHubSync.buildOutgoingPayload(mergedLocal, remotePayload, SyncScope(plugins = false, history = true, bookmarks = true))
+        assertEquals(listOf(remoteTomb), partialOut.pluginTombstones)
+        assertEquals(listOf(remoteRepoTomb), partialOut.repoTombstones)
+        assertEquals(4_000L, partialOut.repoUpdatedAt["https://example.test/remote/repo.json"])
+
+        val fullOut = GitHubSync.buildOutgoingPayload(mergedLocal, remotePayload, SyncScope.ALL)
+        assertTrue(fullOut.pluginTombstones.isEmpty())
+        assertTrue(fullOut.repoTombstones.isEmpty())
+        // Wait: un-tombstoned remote repo IS preserved when local couldn't finish adding it!
+        assertEquals(listOf("https://example.test/remote/repo.json"), fullOut.repos)
+    }
+
+    @Test
+    fun `buildOutgoingPayload keeps failed or deferred remote plugins and drops explicitly tombstoned ones`() {
+        val deferredPlugin = PluginRecord("FailedDownloadExt", 3, "Failed.cs3", "sha", 100L, "https://example.test/r.json", null, updatedAt = 5_000L)
+        val deletedPlugin = PluginRecord("UserDeletedExt", 2, "Del.cs3", "sha2", 100L, "https://example.test/r.json", null, updatedAt = 4_000L)
+        val remotePayload = SyncPayload(
+            plugins = listOf(deferredPlugin, deletedPlugin),
+            repos = listOf("https://example.test/deferred/repo.json", "https://example.test/deleted/repo.json"),
+            repoUpdatedAt = mapOf(
+                "https://example.test/deferred/repo.json" to 5_000L,
+                "https://example.test/deleted/repo.json" to 4_000L,
+            ),
+        )
+        val mergedLocalWithDeletes = SyncPayload(
+            plugins = emptyList(), // FailedDownloadExt didn't download due to network drop; UserDeletedExt was uninstalled locally.
+            repos = emptyList(),
+            pluginTombstones = listOf(KeyTombstone("UserDeletedExt", 8_000L)),
+            repoTombstones = listOf(KeyTombstone("https://example.test/deleted/repo.json", 8_000L)),
+        )
+
+        val out = GitHubSync.buildOutgoingPayload(mergedLocalWithDeletes, remotePayload, SyncScope.ALL)
+        assertEquals(listOf("FailedDownloadExt"), out.plugins.map { it.internalName })
+        assertEquals(listOf("https://example.test/deferred/repo.json"), out.repos)
+    }
 }

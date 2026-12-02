@@ -1,6 +1,7 @@
 package com.devicesync
 
 import android.app.Activity
+import android.content.Context
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.TvType
@@ -117,7 +118,11 @@ object SyncData {
         val nbt = bmkMap.values.maxOrNull() ?: 0L
         val histSum = histMap.keys.sumOf { it.toLong() }
         val bmkSum = bmkMap.keys.sumOf { it.toLong() }
-        "${DataStoreHelper.selectedKeyIndex}:${histMap.size}:${bmkMap.size}:${watIds.size}:${plugins.size}:$pluginVersionSum:$posCount:$nht:$nbt:$histSum:$bmkSum"
+        val pluginNameSum = plugins.sumOf { it.first.internalName.hashCode().toLong() }
+        val userRepos = userRepoUrlsOrNull()
+        val repoSum = userRepos?.sumOf { it.hashCode().toLong() } ?: 0L
+        val repoCount = userRepos?.size ?: 0
+        "${DataStoreHelper.selectedKeyIndex}:${histMap.size}:${bmkMap.size}:${watIds.size}:${plugins.size}:$pluginVersionSum:$pluginNameSum:$repoCount:$repoSum:$posCount:$nht:$nbt:$histSum:$bmkSum"
     }.getOrElse { "" }
 
     fun snapshot(scope: SyncScope, deviceName: String, ledger: SyncLedger): SyncPayload {
@@ -125,6 +130,7 @@ object SyncData {
         val history = if (scope.history) readHistory() else emptyList()
         val bookmarks = if (scope.bookmarks) readBookmarks() else emptyList()
         val episodeProgress = if (scope.history) readEpisodeProgress() else emptyList()
+        val repoTimes = if (scope.plugins) ledger.repoTimes() else emptyMap()
         return SyncPayload(
             device = deviceName,
             isNewDevice = inventory.isNew && episodeProgress.isEmpty(),
@@ -136,7 +142,7 @@ object SyncData {
             newestBookmarkTime = bookmarks.maxOfOrNull { it.bookmarkedTime } ?: 0L,
             history = history,
             bookmarks = bookmarks,
-            plugins = if (scope.plugins) readPlugins() else emptyList(),
+            plugins = if (scope.plugins) readPlugins(ledger) else emptyList(),
             repos = if (scope.plugins) readRepos() else emptyList(),
             historyTombstones = if (scope.history) ledger.historyTombstones() else emptyList(),
             bookmarkTombstones = if (scope.bookmarks) ledger.bookmarkTombstones() else emptyList(),
@@ -144,6 +150,9 @@ object SyncData {
             watchedEpisodes = if (scope.history) readWatchedEpisodes(ledger) else emptyList(),
             episodeProgress = episodeProgress,
             watchedTombstones = if (scope.history) ledger.watchedTombstones() else emptyList(),
+            pluginTombstones = if (scope.plugins) ledger.pluginTombstones() else emptyList(),
+            repoTombstones = if (scope.plugins) ledger.repoTombstones() else emptyList(),
+            repoUpdatedAt = repoTimes,
         )
     }
 
@@ -151,7 +160,7 @@ object SyncData {
         installedPlugins().firstOrNull { it.first.internalName == internalName }?.second
 
     /** Small payload used before a sync to tell the other side what exists. */
-    fun manifest(deviceName: String): SyncPayload {
+    fun manifest(deviceName: String, ledger: SyncLedger? = null): SyncPayload {
         val inventory = inventory()
         val history = readHistory()
         val bookmarks = readBookmarks()
@@ -164,9 +173,11 @@ object SyncData {
             bookmarkCount = inventory.bookmarks,
             newestHistoryTime = history.maxOfOrNull { it.updateTime } ?: 0L,
             newestBookmarkTime = bookmarks.maxOfOrNull { it.bookmarkedTime } ?: 0L,
-            plugins = readPlugins(),
+            plugins = readPlugins(ledger),
             repos = readRepos(),
             watchedCount = inventory.watched,
+            pluginTombstones = ledger?.pluginTombstones().orEmpty(),
+            repoTombstones = ledger?.repoTombstones().orEmpty(),
         )
     }
 
@@ -496,6 +507,50 @@ object SyncData {
         return installed to errors
     }
 
+    /** Uninstalls plugins that the user deleted on a synced device (never touches DeviceSync itself). */
+    fun deleteCloudPlugins(internalNames: List<String>): Pair<Int, List<String>> {
+        if (internalNames.isEmpty()) return 0 to emptyList()
+        var deleted = 0
+        val errors = mutableListOf<String>()
+        val localFiles = installedPlugins().associate { it.first.internalName to it.second }
+
+        internalNames.forEach { name ->
+            if (name.equals(SELF_PLUGIN, ignoreCase = true)) return@forEach
+            val file = localFiles[name] ?: return@forEach
+            try {
+                val ok = runBlocking { PluginManager.deletePlugin(file) }
+                if (ok) deleted++
+                else errors += "Could not remove plugin $name"
+            } catch (t: Throwable) {
+                errors += "Could not remove plugin $name: ${t.message ?: "unknown error"}"
+            }
+        }
+        return deleted to errors
+    }
+
+    /** Removes user-added repositories deleted on a synced device (prebuilt CloudStream repos stay safe). */
+    fun removeRepositories(context: Context, urls: List<String>): Pair<Int, List<String>> {
+        if (urls.isEmpty()) return 0 to emptyList()
+        var removed = 0
+        val errors = mutableListOf<String>()
+        val prebuilt = runCatching { RepositoryManager.PREBUILT_REPOSITORIES.map { it.url }.toSet() }
+            .getOrElse { emptySet() }
+        val userRepos = runCatching { RepositoryManager.getRepositories().toList() }
+            .getOrElse { return 0 to emptyList() }
+
+        urls.forEach { url ->
+            if (url.isBlank() || url in prebuilt) return@forEach
+            val repo = userRepos.firstOrNull { it.url == url } ?: return@forEach
+            try {
+                runBlocking { RepositoryManager.removeRepository(context, repo) }
+                removed++
+            } catch (t: Throwable) {
+                errors += "Repository $url: ${t.message ?: "could not remove"}"
+            }
+        }
+        return removed to errors
+    }
+
     fun refreshApp() {
         try {
             MainActivity.afterPluginsLoadedEvent.invoke(false)
@@ -647,20 +702,45 @@ object SyncData {
         emptyList()
     }
 
-    private fun readPlugins(): List<PluginRecord> = installedPlugins().mapNotNull { (data, file) ->
-        runCatching {
-            PluginRecord(
-                internalName = data.internalName,
-                version = data.version,
-                fileName = file.name,
-                sha256 = RepositoryManager.sha256(file),
-                size = file.length(),
-                repositoryUrl = repositoryUrlFor(file)
-                    ?: data.url?.substringBeforeLast('/', "")?.takeIf { it.isNotBlank() }
-                    ?: FALLBACK_REPO,
-                url = data.url,
-            )
-        }.getOrNull()
+    /** Returns null until CloudStream finishes loading plugins at startup so we never treat unloaded plugins as deleted. */
+    fun installedPluginMapOrNull(): Map<String, Long>? {
+        val loaded = runCatching {
+            PluginManager.loadedLocalPlugins && PluginManager.loadedOnlinePlugins
+        }.getOrDefault(false)
+        if (!loaded) return null
+
+        return installedPlugins().associate { (data, file) ->
+            data.internalName to maxOf(file.lastModified(), 1L)
+        }
+    }
+
+    /** Only tracks removable user repos — CloudStream's built-in repo entries are hardcoded in the app and aren't deletable, though extensions from them totally are. */
+    fun userRepoUrlsOrNull(): Set<String>? = runCatching {
+        val prebuilt = RepositoryManager.PREBUILT_REPOSITORIES.map { it.url }.toSet()
+        RepositoryManager.getRepositories()
+            .map { it.url }
+            .filter { it.isNotBlank() && it !in prebuilt }
+            .toSet()
+    }.getOrNull()
+
+    private fun readPlugins(ledger: SyncLedger? = null): List<PluginRecord> {
+        val recordedTimes = ledger?.pluginTimes().orEmpty()
+        return installedPlugins().mapNotNull { (data, file) ->
+            runCatching {
+                PluginRecord(
+                    internalName = data.internalName,
+                    version = data.version,
+                    fileName = file.name,
+                    sha256 = RepositoryManager.sha256(file),
+                    size = file.length(),
+                    repositoryUrl = repositoryUrlFor(file)
+                        ?: data.url?.substringBeforeLast('/', "")?.takeIf { it.isNotBlank() }
+                        ?: FALLBACK_REPO,
+                    url = data.url,
+                    updatedAt = recordedTimes[data.internalName] ?: maxOf(file.lastModified(), 1L),
+                )
+            }.getOrNull()
+        }
     }
 
     private fun allRepositories(): List<RepositoryData> = runCatching {

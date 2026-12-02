@@ -45,9 +45,12 @@ data class PluginRecord(
     val size: Long,
     val repositoryUrl: String,
     val url: String?,
+    val updatedAt: Long = 0L,
 )
 
 data class Tombstone(val id: Int, val time: Long)
+
+data class KeyTombstone(val key: String, val time: Long)
 
 data class WatchedEpisodeRecord(val id: Int, val updatedAt: Long)
 
@@ -426,6 +429,9 @@ data class SyncPayload(
     val episodeProgress: List<EpisodeProgressRecord> = emptyList(),
     val watchedTombstones: List<Tombstone> = emptyList(),
     val knownDevices: List<DeviceRecord> = emptyList(),
+    val pluginTombstones: List<KeyTombstone> = emptyList(),
+    val repoTombstones: List<KeyTombstone> = emptyList(),
+    val repoUpdatedAt: Map<String, Long> = emptyMap(),
 ) {
     /** Merges known device heartbeats cleanly and prunes legacy ghost duplicates. */
     fun withMergedDevice(
@@ -470,6 +476,9 @@ data class SyncPayload(
         bookmarkTombstones = if (scope.bookmarks) bookmarkTombstones else emptyList(),
         plugins = if (scope.plugins) plugins else emptyList(),
         repos = if (scope.plugins) repos else emptyList(),
+        pluginTombstones = if (scope.plugins) pluginTombstones else emptyList(),
+        repoTombstones = if (scope.plugins) repoTombstones else emptyList(),
+        repoUpdatedAt = if (scope.plugins) repoUpdatedAt else emptyMap(),
     )
 }
 
@@ -493,11 +502,17 @@ data class MergePlan(
     val watchedAdded: Int = 0,
     val progressUpdated: Int = 0,
     val episodeProgressDeletes: List<Int> = emptyList(),
+    val pluginsToDelete: List<String> = emptyList(),
+    val reposToDelete: List<String> = emptyList(),
+    val pluginTombstonesToStore: List<KeyTombstone> = emptyList(),
+    val repoTombstonesToStore: List<KeyTombstone> = emptyList(),
+    val repoWriteTimes: Map<String, Long> = emptyMap(),
 ) {
     val isEmpty: Boolean
         get() = historyWrites.isEmpty() && historyDeletes.isEmpty() &&
             bookmarkWrites.isEmpty() && bookmarkDeletes.isEmpty() &&
-            pluginsToInstall.isEmpty() && reposToAdd.isEmpty() &&
+            pluginsToInstall.isEmpty() && pluginsToDelete.isEmpty() &&
+            reposToAdd.isEmpty() && reposToDelete.isEmpty() &&
             watchedWrites.isEmpty() && watchedDeletes.isEmpty() &&
             episodeProgressWrites.isEmpty() && episodeProgressDeletes.isEmpty()
 }
@@ -601,16 +616,61 @@ object MergePlanner {
         val liveBookmarks = (localBookmarks.keys - bookmarkDeletes.toSet()) + writtenBookmarks
         val bookmarkTombstonesToStore = remote.bookmarkTombstones.filter { it.id !in liveBookmarks }
 
+        // Note to self from v23: yes, making plugins add-only turned uninstall into an infinite zombie loop.
+        // Now plugins AND user repos get proper tombstones too so deleted actually stays dead.
         val localPlugins = local.plugins.associateBy { it.internalName }
+        val localPluginTombs = local.pluginTombstones.associateBy { it.key }
+        val remotePluginTombs = remote.pluginTombstones.associateBy { it.key }
+        val writtenPlugins = mutableSetOf<String>()
         val pluginsToInstall = remote.plugins.filter { candidate ->
+            if (candidate.internalName.equals("DeviceSync", ignoreCase = true)) return@filter false
+            val remoteTomb = remotePluginTombs[candidate.internalName]
+            if (remoteTomb != null && remoteTomb.time >= candidate.updatedAt) return@filter false
+            val localTomb = localPluginTombs[candidate.internalName]
+            if (localTomb != null && localTomb.time >= candidate.updatedAt) return@filter false
+
             val mine = localPlugins[candidate.internalName]
-            // Only move forward; equal versions with different builds must not ping-pong.
-            mine == null || candidate.version > mine.version
+            val install = mine == null || candidate.version > mine.version
+            if (install) writtenPlugins += candidate.internalName
+            install
         }
 
+        val pluginsToDelete = remote.pluginTombstones.mapNotNull { tomb ->
+            if (tomb.key.equals("DeviceSync", ignoreCase = true)) return@mapNotNull null
+            if (tomb.key in writtenPlugins) return@mapNotNull null
+            val mine = localPlugins[tomb.key] ?: return@mapNotNull null
+            if (mine.updatedAt <= tomb.time) tomb.key else null
+        }.distinct()
+
+        val livePlugins = (localPlugins.keys - pluginsToDelete.toSet()) + writtenPlugins
+        val pluginTombstonesToStore = remote.pluginTombstones.filter { it.key !in livePlugins }
+
+        val localRepoSet = local.repos.toSet()
+        val localRepoTombs = local.repoTombstones.associateBy { it.key }
+        val remoteRepoTombs = remote.repoTombstones.associateBy { it.key }
+        val writtenRepos = mutableSetOf<String>()
         val reposToAdd = remote.repos
-            .filter { it.isNotBlank() && it !in local.repos }
+            .filter { url ->
+                if (url.isBlank() || url in localRepoSet) return@filter false
+                val remoteTime = remote.repoUpdatedAt[url] ?: 0L
+                val remoteTomb = remoteRepoTombs[url]
+                if (remoteTomb != null && remoteTomb.time >= remoteTime) return@filter false
+                val localTomb = localRepoTombs[url]
+                if (localTomb != null && localTomb.time >= remoteTime) return@filter false
+                writtenRepos += url
+                true
+            }
             .distinct()
+
+        val reposToDelete = remote.repoTombstones.mapNotNull { tomb ->
+            if (tomb.key in writtenRepos || tomb.key !in localRepoSet) return@mapNotNull null
+            val localTime = local.repoUpdatedAt[tomb.key] ?: 0L
+            if (localTime <= tomb.time) tomb.key else null
+        }.distinct()
+
+        val liveRepos = (localRepoSet - reposToDelete.toSet()) + writtenRepos
+        val repoTombstonesToStore = remote.repoTombstones.filter { it.key !in liveRepos }
+        val repoWriteTimes = reposToAdd.associateWith { url -> remote.repoUpdatedAt[url] ?: 0L }
 
         val localWatched = local.watchedEpisodes.associateBy { it.id }
         val localWatchedTombstones = local.watchedTombstones.associateBy { it.id }
@@ -711,6 +771,11 @@ object MergePlanner {
             watchedAdded = watchedAdded,
             progressUpdated = progressUpdated,
             episodeProgressDeletes = episodeProgressDeletes,
+            pluginsToDelete = pluginsToDelete,
+            reposToDelete = reposToDelete,
+            pluginTombstonesToStore = pluginTombstonesToStore,
+            repoTombstonesToStore = repoTombstonesToStore,
+            repoWriteTimes = repoWriteTimes,
         )
     }
 }
@@ -734,11 +799,14 @@ data class SyncResult(
     val watchedAdded: Int = 0,
     val watchedDeleted: Int = 0,
     val progressUpdated: Int = 0,
+    val pluginsDeleted: Int = 0,
+    val reposDeleted: Int = 0,
 ) {
     val localChangeCount: Int
         get() = historyAdded + historyUpdated + historyDeleted +
             bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
-            pluginsInstalled + reposAdded + watchedAdded + watchedDeleted + progressUpdated
+            pluginsInstalled + pluginsDeleted + reposAdded + reposDeleted +
+            watchedAdded + watchedDeleted + progressUpdated
 
     fun shortBannerText(): String {
         if (!ok) return "Sync paused · Check DeviceSync"
@@ -749,7 +817,10 @@ data class SyncResult(
             if (bmk > 0) add("$bmk bookmark${if (bmk == 1) "" else "s"}")
             val wat = watchedAdded + watchedDeleted
             if (wat > 0) add("$wat watched")
-            if (pluginsInstalled > 0) add("$pluginsInstalled plugin${if (pluginsInstalled == 1) "" else "s"}")
+            val plug = pluginsInstalled + pluginsDeleted
+            if (plug > 0) add("$plug plugin${if (plug == 1) "" else "s"}")
+            val rep = reposAdded + reposDeleted
+            if (rep > 0 && plug == 0) add("$rep repo${if (rep == 1) "" else "s"}")
         }
         return if (parts.isEmpty()) "Cloud in sync" else "Synced · ${parts.joinToString(", ")}"
     }
@@ -783,8 +854,10 @@ data class SyncResult(
         }
 
         if (pluginsInstalled > 0) lines += "Plugins installed: $pluginsInstalled"
+        if (pluginsDeleted > 0) lines += "Plugins removed: $pluginsDeleted"
         if (pluginsSent > 0) lines += "Plugins sent: $pluginsSent"
         if (reposAdded > 0) lines += "Repositories added: $reposAdded"
+        if (reposDeleted > 0) lines += "Repositories removed: $reposDeleted"
 
         if (!message.isNullOrBlank()) {
             lines.add(0, message)
@@ -885,11 +958,15 @@ object SyncWire {
             append('|').append(row.size)
             append('|').append(escape(row.repositoryUrl))
             append('|').append(escape(row.url))
+            if (row.updatedAt > 0L) append('|').append(row.updatedAt)
             append('\n')
         }
 
         payload.repos.forEach { url ->
-            append("R|").append(escape(url)).append('\n')
+            append("R|").append(escape(url))
+            val ts = payload.repoUpdatedAt[url] ?: 0L
+            if (ts > 0L) append('|').append(ts)
+            append('\n')
         }
 
         payload.historyTombstones.forEach { tomb ->
@@ -910,6 +987,14 @@ object SyncWire {
 
         payload.watchedTombstones.forEach { tomb ->
             append("TW|").append(tomb.id).append('|').append(tomb.time).append('\n')
+        }
+
+        payload.pluginTombstones.forEach { tomb ->
+            append("TP|").append(escape(tomb.key)).append('|').append(tomb.time).append('\n')
+        }
+
+        payload.repoTombstones.forEach { tomb ->
+            append("TR|").append(escape(tomb.key)).append('|').append(tomb.time).append('\n')
         }
 
         payload.knownDevices.forEach { dev ->
@@ -967,6 +1052,9 @@ object SyncWire {
         val episodeProgress = mutableListOf<EpisodeProgressRecord>()
         val watchedTombstones = mutableListOf<Tombstone>()
         val knownDevices = mutableListOf<DeviceRecord>()
+        val pluginTombstones = mutableListOf<KeyTombstone>()
+        val repoTombstones = mutableListOf<KeyTombstone>()
+        val repoUpdatedAt = linkedMapOf<String, Long>()
         val warnings = mutableListOf<String>()
         if (!hasHeader) warnings += "Missing header; recovered valid rows."
 
@@ -1015,9 +1103,11 @@ object SyncWire {
                     }
                 }
                 line.startsWith("R|") -> {
-                    val url = unescape(line.substringAfter('|'))
+                    val parts = line.split('|')
+                    val url = parts.getOrNull(1)?.let(::unescape).orEmpty()
                     if (url.isNotBlank()) {
                         repos += url
+                        parts.getOrNull(2)?.toLongOrNull()?.let { if (it > 0L) repoUpdatedAt[url] = it }
                         parsedValidRecordOrMeta = true
                     }
                 }
@@ -1039,6 +1129,14 @@ object SyncWire {
                 }
                 line.startsWith("TW|") -> decodeTombstone(line)?.let {
                     watchedTombstones += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("TP|") -> decodeKeyTombstone(line)?.let {
+                    pluginTombstones += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("TR|") -> decodeKeyTombstone(line)?.let {
+                    repoTombstones += it
                     parsedValidRecordOrMeta = true
                 }
                 line.startsWith("D|") -> decodeDevice(line)?.let {
@@ -1072,6 +1170,9 @@ object SyncWire {
             episodeProgress = episodeProgress,
             watchedTombstones = watchedTombstones,
             knownDevices = knownDevices,
+            pluginTombstones = pluginTombstones,
+            repoTombstones = repoTombstones,
+            repoUpdatedAt = repoUpdatedAt,
         )
         return if (hasHeader) raw else raw.reconciledCounts().copy(warnings = warnings)
     }
@@ -1133,6 +1234,7 @@ object SyncWire {
             size = size,
             repositoryUrl = unescape(f[6]),
             url = unescape(f[7]).ifEmpty { null },
+            updatedAt = f.getOrNull(8)?.toLongOrNull() ?: 0L,
         )
     }
 
@@ -1142,6 +1244,14 @@ object SyncWire {
         val id = f[1].toIntOrNull() ?: return null
         val time = f[2].toLongOrNull() ?: return null
         return Tombstone(id, time)
+    }
+
+    private fun decodeKeyTombstone(line: String): KeyTombstone? {
+        val f = line.split('|')
+        if (f.size < 3) return null
+        val key = unescape(f[1]).takeIf { it.isNotBlank() } ?: return null
+        val time = f[2].toLongOrNull() ?: return null
+        return KeyTombstone(key, time)
     }
 
     private fun decodeEpisodeProgress(line: String): EpisodeProgressRecord? {

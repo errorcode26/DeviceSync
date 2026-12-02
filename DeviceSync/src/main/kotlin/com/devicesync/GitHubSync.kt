@@ -829,7 +829,12 @@ object GitHubSync {
 
         fun fail(msg: String): SyncResult {
             val idx = DataStoreHelper.selectedKeyIndex
-            prefs(context).edit().putString("last_sync_error_$idx", msg).apply()
+            prefs(context).edit()
+                .putString("last_sync_error_$idx", msg)
+                // Drop fast-path cache if a sync died mid-flight so next run re-checks cleanly.
+                .remove("last_local_digest_$idx")
+                .remove("last_quick_sig_$idx")
+                .apply()
             return SyncResult(
                 ok = false,
                 message = msg,
@@ -939,7 +944,9 @@ object GitHubSync {
             var bookmarksUpdated = 0
             var bookmarksDeleted = 0
             var reposAdded = 0
+            var reposDeleted = 0
             var pluginsInstalled = 0
+            var pluginsDeleted = 0
             var watchedAdded = 0
             var watchedDeleted = 0
             var progressUpdated = 0
@@ -984,11 +991,19 @@ object GitHubSync {
                 progressUpdated = outcome.progressWritten
                 errors += outcome.errors
 
-                val repoResult = AutoSync.suppressChanges { SyncData.addRepositories(plan.reposToAdd) }
-                reposAdded = repoResult.first
-                errors += repoResult.second
+                if (scope.plugins) {
+                    val repoResult = AutoSync.suppressChanges { SyncData.addRepositories(plan.reposToAdd) }
+                    reposAdded = repoResult.first
+                    errors += repoResult.second
 
-                SyncEngine.commitMerge(ledger, plan)
+                    val repoDelResult = AutoSync.suppressChanges { SyncData.removeRepositories(context, plan.reposToDelete) }
+                    reposDeleted = repoDelResult.first
+                    errors += repoDelResult.second
+
+                    val pluginDelResult = AutoSync.suppressChanges { SyncData.deleteCloudPlugins(plan.pluginsToDelete) }
+                    pluginsDeleted = pluginDelResult.first
+                    errors += pluginDelResult.second
+                }
 
                 val hostActivity = (activity ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
                     ?.takeIf { !it.isDestroyed && !it.isFinishing }
@@ -1004,9 +1019,10 @@ object GitHubSync {
                     }
                     pluginsInstalled = pluginResult.first
                     errors += pluginResult.second
-                    // Catch any deletion made while plugins were installing.
-                    SyncEngine.prepareLocal(ledger)
                 }
+
+                // Commit after disk installs & uninstalls settle so we keep remote install times and don't forget failed downloads.
+                SyncEngine.commitMerge(ledger, plan)
             } else {
                 SyncEngine.commitLocalSnapshot(ledger)
             }
@@ -1066,6 +1082,17 @@ object GitHubSync {
                         remote.payload?.let { latestRemote ->
                             val retryPlan = MergePlanner.plan(retryLocal, latestRemote.filtered(scope))
                             AutoSync.suppressChanges { SyncData.apply(retryPlan) }
+                            if (scope.plugins) {
+                                val retryRepoAdd = AutoSync.suppressChanges { SyncData.addRepositories(retryPlan.reposToAdd) }
+                                reposAdded += retryRepoAdd.first
+                                errors += retryRepoAdd.second
+                                val retryRepoDel = AutoSync.suppressChanges { SyncData.removeRepositories(context, retryPlan.reposToDelete) }
+                                reposDeleted += retryRepoDel.first
+                                errors += retryRepoDel.second
+                                val retryPlugDel = AutoSync.suppressChanges { SyncData.deleteCloudPlugins(retryPlan.pluginsToDelete) }
+                                pluginsDeleted += retryPlugDel.first
+                                errors += retryPlugDel.second
+                            }
                             SyncEngine.commitMerge(ledger, retryPlan)
                         }
                     }
@@ -1095,13 +1122,26 @@ object GitHubSync {
                 }
             }
 
-            prefs.edit()
-                .putString("last_local_digest_$accountIdx", localAfterDigest)
-                .putString("last_quick_sig_$accountIdx", SyncData.quickSignature())
-                .putString("last_digest_$accountIdx", outgoingDigest)
-                .putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
-                .remove("last_sync_error_$accountIdx")
-                .apply()
+            val localPluginVersions = mergedLocal.plugins.associate { it.internalName to it.version }
+            val localRepoSet = mergedLocal.repos.toSet()
+            val pendingRemoteInstall = remotePayload != null && direction != SyncDirection.PUSH_ONLY && scope.plugins &&
+                (outgoingPayload.plugins.any { op -> (localPluginVersions[op.internalName] ?: -1) < op.version } ||
+                    outgoingPayload.repos.any { it !in localRepoSet })
+            val hasPendingWork = errors.isNotEmpty() || pendingRemoteInstall
+
+            prefs.edit().apply {
+                if (hasPendingWork) {
+                    // Something didn't finish (flaky Wi-Fi or background run with no Activity); keep re-trying next sync.
+                    remove("last_local_digest_$accountIdx")
+                    remove("last_quick_sig_$accountIdx")
+                } else {
+                    putString("last_local_digest_$accountIdx", localAfterDigest)
+                    putString("last_quick_sig_$accountIdx", SyncData.quickSignature())
+                }
+                putString("last_digest_$accountIdx", outgoingDigest)
+                putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
+                remove("last_sync_error_$accountIdx")
+            }.apply()
 
             if (pushed) {
                 CloudNudge.sendAsync(user, accountIdx, devId)
@@ -1109,7 +1149,7 @@ object GitHubSync {
 
             val localChanges = historyAdded + historyUpdated + historyDeleted +
                 bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
-                pluginsInstalled + reposAdded +
+                pluginsInstalled + pluginsDeleted + reposAdded + reposDeleted +
                 watchedAdded + watchedDeleted + progressUpdated
             if (localChanges > 0 && !suppressUiRefresh) {
                 AutoSync.suppressChanges {
@@ -1152,6 +1192,8 @@ object GitHubSync {
                 watchedAdded = watchedAdded,
                 watchedDeleted = watchedDeleted,
                 progressUpdated = progressUpdated,
+                pluginsDeleted = pluginsDeleted,
+                reposDeleted = reposDeleted,
             )
         } catch (t: Throwable) {
             return fail("Cloud sync failed: ${t.message ?: t.javaClass.simpleName}")
@@ -1221,17 +1263,67 @@ object GitHubSync {
         remotePayload: SyncPayload?,
         scope: SyncScope,
     ): SyncPayload {
-        if (remotePayload == null || scope == SyncScope.ALL) return mergedLocal
+        if (remotePayload == null) return mergedLocal
+
+        // Oops-proof safety net: if a plugin download or repo add choked on bad Wi-Fi (or background sync
+        // had no Activity), don't accidentally wipe it from GitHub when we push back — keep anything un-tombstoned.
+        val activePluginTombs = (mergedLocal.pluginTombstones + remotePayload.pluginTombstones)
+            .groupBy { it.key }
+            .mapValues { (_, list) -> list.maxOf { it.time } }
+        val activeRepoTombs = (mergedLocal.repoTombstones + remotePayload.repoTombstones)
+            .groupBy { it.key }
+            .mapValues { (_, list) -> list.maxOf { it.time } }
+
+        val mergedPlugins = if (scope.plugins) {
+            val byName = mergedLocal.plugins.associateByTo(linkedMapOf()) { it.internalName }
+            remotePayload.plugins.forEach { rp ->
+                val tombTime = activePluginTombs[rp.internalName]
+                if (tombTime != null && tombTime >= rp.updatedAt) return@forEach
+                val mine = byName[rp.internalName]
+                if (mine == null || rp.version > mine.version) {
+                    byName[rp.internalName] = rp
+                }
+            }
+            byName.values.toList()
+        } else {
+            remotePayload.plugins
+        }
+
+        val mergedRepos: List<String>
+        val mergedRepoTimes: Map<String, Long>
+        if (scope.plugins) {
+            val repoSet = mergedLocal.repos.toCollection(linkedSetOf())
+            val repoTimes = mergedLocal.repoUpdatedAt.toMutableMap()
+            remotePayload.repos.forEach { rr ->
+                val remoteTime = remotePayload.repoUpdatedAt[rr] ?: 0L
+                val tombTime = activeRepoTombs[rr]
+                if (tombTime != null && tombTime >= remoteTime) return@forEach
+                if (repoSet.add(rr) && remoteTime > 0L) {
+                    repoTimes[rr] = maxOf(repoTimes[rr] ?: 0L, remoteTime)
+                }
+            }
+            mergedRepos = repoSet.toList()
+            mergedRepoTimes = repoTimes
+        } else {
+            mergedRepos = remotePayload.repos
+            mergedRepoTimes = remotePayload.repoUpdatedAt
+        }
+
+        if (scope == SyncScope.ALL) {
+            return mergedLocal.copy(
+                plugins = mergedPlugins,
+                repos = mergedRepos,
+                repoUpdatedAt = mergedRepoTimes,
+            )
+        }
 
         val history = if (scope.history) mergedLocal.history else remotePayload.history
         val bookmarks = if (scope.bookmarks) mergedLocal.bookmarks else remotePayload.bookmarks
-        val plugins = if (scope.plugins) mergedLocal.plugins else remotePayload.plugins
-        val repos = if (scope.plugins) mergedLocal.repos else remotePayload.repos
         val watchedEpisodes = if (scope.history) mergedLocal.watchedEpisodes else remotePayload.watchedEpisodes
         val episodeProgress = if (scope.history) mergedLocal.episodeProgress else remotePayload.episodeProgress
 
         return mergedLocal.copy(
-            isNewDevice = history.isEmpty() && bookmarks.isEmpty() && plugins.isEmpty() &&
+            isNewDevice = history.isEmpty() && bookmarks.isEmpty() && mergedPlugins.isEmpty() &&
                 watchedEpisodes.isEmpty() && episodeProgress.isEmpty(),
             historyCount = if (scope.history) mergedLocal.historyCount else remotePayload.historyCount,
             newestHistoryTime = if (scope.history) mergedLocal.newestHistoryTime else remotePayload.newestHistoryTime,
@@ -1245,8 +1337,11 @@ object GitHubSync {
             newestBookmarkTime = if (scope.bookmarks) mergedLocal.newestBookmarkTime else remotePayload.newestBookmarkTime,
             bookmarks = bookmarks,
             bookmarkTombstones = if (scope.bookmarks) mergedLocal.bookmarkTombstones else remotePayload.bookmarkTombstones,
-            plugins = plugins,
-            repos = repos,
+            plugins = mergedPlugins,
+            repos = mergedRepos,
+            pluginTombstones = if (scope.plugins) mergedLocal.pluginTombstones else remotePayload.pluginTombstones,
+            repoTombstones = if (scope.plugins) mergedLocal.repoTombstones else remotePayload.repoTombstones,
+            repoUpdatedAt = mergedRepoTimes,
         )
     }
 

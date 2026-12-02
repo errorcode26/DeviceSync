@@ -50,7 +50,12 @@ class SyncMergeTest {
         plot = null,
     )
 
-    private fun plugin(name: String, version: Int, hash: String = "hash-$name-$version") = PluginRecord(
+    private fun plugin(
+        name: String,
+        version: Int,
+        hash: String = "hash-$name-$version",
+        updatedAt: Long = 0L,
+    ) = PluginRecord(
         internalName = name,
         version = version,
         fileName = "$name.cs3",
@@ -58,6 +63,7 @@ class SyncMergeTest {
         size = 1024,
         repositoryUrl = "https://example.test/repo.json",
         url = "https://example.test/$name.cs3",
+        updatedAt = updatedAt,
     )
 
     // ---------------------------------------------------------------- wire
@@ -368,16 +374,20 @@ class SyncMergeTest {
             ok = true,
             durationMs = 1200L,
             pluginsInstalled = 2,
+            pluginsDeleted = 1,
             pluginsSent = 3,
             reposAdded = 1,
+            reposDeleted = 2,
             errors = (1..8).map { "err $it" },
         )
 
         val summary = result.summary()
 
         assertTrue(summary.contains("Plugins installed: 2"))
+        assertTrue(summary.contains("Plugins removed: 1"))
         assertTrue(summary.contains("Plugins sent: 3"))
         assertTrue(summary.contains("Repositories added: 1"))
+        assertTrue(summary.contains("Repositories removed: 2"))
         assertTrue(summary.contains("- err 6"))
         assertFalse(summary.contains("- err 7"))
         assertTrue(summary.contains("- and 2 more"))
@@ -662,5 +672,204 @@ class SyncMergeTest {
 
         assertEquals(listOf(Tombstone(10, 9_000L)), added)
         assertEquals(listOf(20), removed)
+    }
+
+    @Test
+    fun `wire round trips plugin timestamps repo timestamps and delete tombstones while reading legacy v23 rows`() {
+        val repoUrl = "https://example.test/custom|repo/repo.json"
+        val payload = SyncPayload(
+            device = "Pixel",
+            plugins = listOf(plugin("CoolStream", 4, updatedAt = 5_000L)),
+            repos = listOf(repoUrl),
+            repoUpdatedAt = mapOf(repoUrl to 4_200L),
+            pluginTombstones = listOf(KeyTombstone("OldPlugin", 7_000L)),
+            repoTombstones = listOf(KeyTombstone("https://example.test/deleted/repo.json", 7_500L)),
+        )
+
+        val decoded = SyncWire.decode(SyncWire.encode(payload))
+        assertNotNull(decoded)
+        assertEquals(5_000L, decoded!!.plugins.single().updatedAt)
+        assertEquals(listOf(repoUrl), decoded.repos)
+        assertEquals(4_200L, decoded.repoUpdatedAt[repoUrl])
+        assertEquals(listOf(KeyTombstone("OldPlugin", 7_000L)), decoded.pluginTombstones)
+        assertEquals(listOf(KeyTombstone("https://example.test/deleted/repo.json", 7_500L)), decoded.repoTombstones)
+
+        // Legacy v23 payloads had 8-field P| lines and 2-field R| lines with no timestamps.
+        val legacyWire = """
+            DS1
+            device=OldTV
+            new=0
+            account=Main
+            accountIndex=0
+            ih=0
+            ib=0
+            iw=0
+            nht=0
+            nbt=0
+            P|LegacyExt|2|LegacyExt.cs3|sha-1|512|https%3A//example.test/repo.json|
+            R|https%3A//example.test/repo.json
+        """.trimIndent()
+        val legacyDecoded = SyncWire.decode(legacyWire)
+        assertNotNull(legacyDecoded)
+        assertEquals("LegacyExt", legacyDecoded!!.plugins.single().internalName)
+        assertEquals(0L, legacyDecoded.plugins.single().updatedAt)
+        assertEquals(listOf("https://example.test/repo.json"), legacyDecoded.repos)
+        assertTrue(legacyDecoded.repoUpdatedAt.isEmpty())
+    }
+
+    @Test
+    fun `plugin and repo uninstall blocks cloud reinstall and propagates deletion to peers`() {
+        val repoUrl = "https://example.test/custom/repo.json"
+        val phoneDeleted = SyncPayload(
+            pluginTombstones = listOf(KeyTombstone("AnnoyingExt", 8_000L)),
+            repoTombstones = listOf(KeyTombstone(repoUrl, 8_000L)),
+        )
+        val cloudOld = SyncPayload(
+            plugins = listOf(plugin("AnnoyingExt", 3, updatedAt = 2_000L), plugin("KeepExt", 1, updatedAt = 2_000L)),
+            repos = listOf(repoUrl, "https://example.test/keep/repo.json"),
+            repoUpdatedAt = mapOf(repoUrl to 2_000L, "https://example.test/keep/repo.json" to 2_000L),
+        )
+
+        // Phone syncs: must NOT re-download AnnoyingExt or re-add the deleted repo from cloud!
+        val phonePlan = MergePlanner.plan(phoneDeleted, cloudOld)
+        assertEquals(listOf("KeepExt"), phonePlan.pluginsToInstall.map { it.internalName })
+        assertEquals(listOf("https://example.test/keep/repo.json"), phonePlan.reposToAdd)
+
+        // Phone uploads tombstones -> TV pulls cloud -> TV uninstalls AnnoyingExt & removes custom repo.
+        val cloudWithTombs = SyncPayload(
+            plugins = listOf(plugin("KeepExt", 1, updatedAt = 2_000L)),
+            repos = listOf("https://example.test/keep/repo.json"),
+            repoUpdatedAt = mapOf("https://example.test/keep/repo.json" to 2_000L),
+            pluginTombstones = listOf(KeyTombstone("AnnoyingExt", 8_000L)),
+            repoTombstones = listOf(KeyTombstone(repoUrl, 8_000L)),
+        )
+        val tvLocal = SyncPayload(
+            plugins = listOf(plugin("AnnoyingExt", 3, updatedAt = 2_000L), plugin("KeepExt", 1, updatedAt = 2_000L)),
+            repos = listOf(repoUrl, "https://example.test/keep/repo.json"),
+            repoUpdatedAt = mapOf(repoUrl to 2_000L, "https://example.test/keep/repo.json" to 2_000L),
+        )
+        val tvPlan = MergePlanner.plan(tvLocal, cloudWithTombs)
+        assertEquals(listOf("AnnoyingExt"), tvPlan.pluginsToDelete)
+        assertEquals(listOf(repoUrl), tvPlan.reposToDelete)
+        assertTrue(tvPlan.pluginsToInstall.isEmpty())
+        assertTrue(tvPlan.reposToAdd.isEmpty())
+    }
+
+    @Test
+    fun `reinstalling plugin or repo newer than tombstone overrides deletion cleanly`() {
+        val repoUrl = "https://example.test/reborn/repo.json"
+        val tvReinstalled = SyncPayload(
+            plugins = listOf(plugin("PhoenixExt", 5, updatedAt = 12_000L)),
+            repos = listOf(repoUrl),
+            repoUpdatedAt = mapOf(repoUrl to 12_000L),
+        )
+        val staleCloud = SyncPayload(
+            pluginTombstones = listOf(KeyTombstone("PhoenixExt", 5_000L)),
+            repoTombstones = listOf(KeyTombstone(repoUrl, 5_000L)),
+        )
+
+        val tvPlan = MergePlanner.plan(tvReinstalled, staleCloud)
+        assertTrue(tvPlan.pluginsToDelete.isEmpty())
+        assertTrue(tvPlan.reposToDelete.isEmpty())
+        assertTrue(tvPlan.pluginTombstonesToStore.isEmpty())
+        assertTrue(tvPlan.repoTombstonesToStore.isEmpty())
+
+        // Reverse: fresh device sees PhoenixExt@12000 + old tombstone@5000 on remote -> installs newer & drops stale tomb.
+        val freshPlan = MergePlanner.plan(SyncPayload(), tvReinstalled.copy(
+            pluginTombstones = staleCloud.pluginTombstones,
+            repoTombstones = staleCloud.repoTombstones,
+        ))
+        assertEquals(listOf("PhoenixExt"), freshPlan.pluginsToInstall.map { it.internalName })
+        assertEquals(listOf(repoUrl), freshPlan.reposToAdd)
+        assertTrue(freshPlan.pluginTombstonesToStore.isEmpty())
+        assertTrue(freshPlan.repoTombstonesToStore.isEmpty())
+    }
+
+    @Test
+    fun `DeviceSync self-plugin is never targeted by remote delete tombstones`() {
+        val local = SyncPayload(plugins = listOf(plugin("DeviceSync", 24, updatedAt = 1_000L)))
+        val hostileRemote = SyncPayload(
+            plugins = listOf(plugin("DeviceSync", 25, updatedAt = 9_000L)),
+            pluginTombstones = listOf(KeyTombstone("DeviceSync", 99_000L)),
+        )
+        val plan = MergePlanner.plan(local, hostileRemote)
+        assertTrue(plan.pluginsToInstall.isEmpty())
+        assertTrue(plan.pluginsToDelete.isEmpty())
+    }
+
+    @Test
+    fun `reconcileStringCollection skips unloaded boot state seeds baseline safely and tracks uninstalls`() {
+        var times = emptyMap<String, Long>()
+        var initialized = false
+        val addedTombs = mutableListOf<KeyTombstone>()
+        val removedTombs = mutableListOf<String>()
+
+        // Startup race: null disk scan must do nothing (no baseline marked, no fake tombstones!).
+        SyncEngine.reconcileStringCollection(
+            now = 5_000L,
+            baselineInitialized = initialized,
+            markBaseline = { initialized = true },
+            currentTimes = null,
+            previousTimes = mapOf("OldExt" to 1_000L),
+            existingTombstones = emptyList(),
+            setTimes = { times = it },
+            addTombstones = { addedTombs.addAll(it) },
+            removeTombstones = { removedTombs.addAll(it) },
+        )
+        assertFalse(initialized)
+        assertTrue(addedTombs.isEmpty())
+
+        // First upgrade scan: seeds existing file timestamps without slapping `now` onto them.
+        SyncEngine.reconcileStringCollection(
+            now = 5_000L,
+            baselineInitialized = initialized,
+            markBaseline = { initialized = true },
+            currentTimes = mapOf("OldExt" to 1_000L, "KeepExt" to 2_000L),
+            previousTimes = times,
+            existingTombstones = emptyList(),
+            setTimes = { times = it },
+            addTombstones = { addedTombs.addAll(it) },
+            removeTombstones = { removedTombs.addAll(it) },
+        )
+        assertTrue(initialized)
+        assertEquals(mapOf("OldExt" to 1_000L, "KeepExt" to 2_000L), times)
+        assertTrue(addedTombs.isEmpty())
+
+        // User uninstalls OldExt -> OldExt gets a tombstone at `now` and drops from live times.
+        SyncEngine.reconcileStringCollection(
+            now = 9_000L,
+            baselineInitialized = initialized,
+            markBaseline = { },
+            currentTimes = mapOf("KeepExt" to 2_000L),
+            previousTimes = times,
+            existingTombstones = addedTombs,
+            setTimes = { times = it },
+            addTombstones = { addedTombs.addAll(it) },
+            removeTombstones = { keys ->
+                removedTombs.addAll(keys)
+                addedTombs.removeAll { it.key in keys }
+            },
+        )
+        assertEquals(mapOf("KeepExt" to 2_000L), times)
+        assertEquals(listOf(KeyTombstone("OldExt", 9_000L)), addedTombs)
+
+        // Later user reinstalls OldExt -> gets timestamp >= now and wipes old tombstone.
+        SyncEngine.reconcileStringCollection(
+            now = 15_000L,
+            baselineInitialized = initialized,
+            markBaseline = { },
+            currentTimes = mapOf("KeepExt" to 2_000L, "OldExt" to 14_500L),
+            previousTimes = times,
+            existingTombstones = addedTombs.toList(),
+            setTimes = { times = it },
+            addTombstones = { addedTombs.addAll(it) },
+            removeTombstones = { keys ->
+                removedTombs.addAll(keys)
+                addedTombs.removeAll { it.key in keys }
+            },
+        )
+        assertEquals(15_000L, times["OldExt"])
+        assertEquals(listOf("OldExt"), removedTombs)
+        assertTrue(addedTombs.isEmpty())
     }
 }

@@ -49,11 +49,11 @@
 
 - **`DS1` Wire Protocol (`|`-escaped lines):**
   - Metadata (`device`, `new`, `account`, `accountIndex`, counts/timestamps)
-  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins), `R|` (repo URLs), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|` (180-day tombstones), `D|` (device heartbeat list, 90-day TTL, max 20; timestamp ignored in `contentDigest()` so heartbeats never spam `PUT`s).
+  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (repo URLs + timestamp), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|` (180-day tombstones for shows, bookmarks, watched flags, plugins, and user repos), `D|` (device heartbeat list, 90-day TTL, max 20; timestamp ignored in `contentDigest()` so heartbeats never spam `PUT`s).
 - **Deterministic conflict resolution:**
-  - Newer timestamp wins for history (`updateTime`), bookmarks (`bookmarkedTime`), and watched episodes (`updatedAt`); episode positions keep highest progress fraction (`> 0.5%` delta).
-  - Tombstones propagate deletions unless an item was re-watched/re-bookmarked at a newer timestamp (`record.time > tomb.time`).
-  - Plugins only install/upgrade forward (`remote.version > local.version`). Unchecked scopes are preserved from `remotePayload` via `buildOutgoingPayload()`.
+  - Newer timestamp wins for history (`updateTime`), bookmarks (`bookmarkedTime`), watched episodes (`updatedAt`), plugins, and user repositories; episode positions keep highest progress fraction (`> 0.5%` delta).
+  - Tombstones propagate deletions across Cloud and Wi-Fi unless an item was re-watched, re-bookmarked, or reinstalled at a newer timestamp (`record.time > tomb.time`), guarded by `loadedLocalPlugins && loadedOnlinePlugins` on boot so early background syncs never emit false deletes.
+  - Unchecked scopes (e.g. `plugins = false`) preserve remote plugins, repositories, and their tombstones via `buildOutgoingPayload()`.
 - **Profiles:** Background auto-sync stays scoped to the **active profile** (`DataStoreHelper.selectedKeyIndex`); the UI displays the real CloudStream profile name (`IdentitySummaryCard`), profile-switcher chips (`DataStoreHelper.setAccount`), and a foreground **Sync All Profiles** action (`syncAllProfiles` inside `syncLock` + `AutoSync.suppressChanges`).
 - **Fault tolerance & Auto-fix:**
   - `304` with empty/corrupt local cache auto-clears cache and re-fetches fresh.
@@ -91,7 +91,7 @@ DEVICESYNC_GITHUB_CLIENT_ID=your_oauth_client_id
 
 ### Commands
 ```bash
-# Unit tests (68 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
+# Unit tests (75 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
 ./gradlew :DeviceSync:testDebugUnitTest --no-daemon
 
 # Build plugin (.cs3) & generate plugins.json

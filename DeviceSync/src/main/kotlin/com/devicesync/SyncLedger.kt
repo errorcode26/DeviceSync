@@ -27,6 +27,12 @@ class SyncLedger(
         private const val KEY_HISTORY_TOMBSTONES = "history_tombstones"
         private const val KEY_BOOKMARK_TOMBSTONES = "bookmark_tombstones"
         private const val KEY_WATCHED_TOMBSTONES = "watched_tombstones"
+        private const val KEY_PLUGINS_INIT = "global_plugins_initialized"
+        private const val KEY_REPOS_INIT = "global_repos_initialized"
+        private const val KEY_PLUGIN_TIMES = "global_known_plugins"
+        private const val KEY_REPO_TIMES = "global_known_repos"
+        private const val KEY_PLUGIN_TOMBSTONES = "global_plugin_tombstones"
+        private const val KEY_REPO_TOMBSTONES = "global_repo_tombstones"
         private const val TOMBSTONE_TTL_MS = 180L * 24 * 60 * 60 * 1000
     }
 
@@ -145,6 +151,51 @@ class SyncLedger(
         setBookmarkTimes(bookmarkTimes)
     }
 
+    // Plugins and repositories belong to the CloudStream install globally, not to one profile.
+    fun hasPluginBaseline(): Boolean = prefs.getBoolean(KEY_PLUGINS_INIT, false)
+
+    fun markPluginBaseline() {
+        prefs.edit().putBoolean(KEY_PLUGINS_INIT, true).apply()
+    }
+
+    fun hasRepoBaseline(): Boolean = prefs.getBoolean(KEY_REPOS_INIT, false)
+
+    fun markRepoBaseline() {
+        prefs.edit().putBoolean(KEY_REPOS_INIT, true).apply()
+    }
+
+    fun pluginTimes(): Map<String, Long> = readStringTimeMap(KEY_PLUGIN_TIMES, minTime = 0L)
+
+    fun setPluginTimes(times: Map<String, Long>) {
+        writeStringTimeMap(KEY_PLUGIN_TIMES, times)
+    }
+
+    fun repoTimes(): Map<String, Long> = readStringTimeMap(KEY_REPO_TIMES, minTime = 0L)
+
+    fun setRepoTimes(times: Map<String, Long>) {
+        writeStringTimeMap(KEY_REPO_TIMES, times)
+    }
+
+    fun pluginTombstones(): List<KeyTombstone> = readKeyTombstones(KEY_PLUGIN_TOMBSTONES)
+
+    fun storePluginTombstones(tombstones: Collection<KeyTombstone>) {
+        storeKeyTombstones(KEY_PLUGIN_TOMBSTONES, tombstones)
+    }
+
+    fun removePluginTombstones(keys: Collection<String>) {
+        removeKeyTombstones(KEY_PLUGIN_TOMBSTONES, keys)
+    }
+
+    fun repoTombstones(): List<KeyTombstone> = readKeyTombstones(KEY_REPO_TOMBSTONES)
+
+    fun storeRepoTombstones(tombstones: Collection<KeyTombstone>) {
+        storeKeyTombstones(KEY_REPO_TOMBSTONES, tombstones)
+    }
+
+    fun removeRepoTombstones(keys: Collection<String>) {
+        removeKeyTombstones(KEY_REPO_TOMBSTONES, keys)
+    }
+
     /** Clears only this account's ledger, never the other profiles. */
     fun reset() {
         prefs.edit()
@@ -189,6 +240,50 @@ class SyncLedger(
 
     private fun writeIdTimeMap(prefKey: String, map: Map<Int, Long>) {
         val encoded = map.entries.joinToString(";") { "${it.key}:${it.value}" }
+        prefs.edit().putString(prefKey, encoded).apply()
+    }
+
+    private fun readKeyTombstones(prefKey: String): List<KeyTombstone> {
+        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        return readStringTimeMap(prefKey, cutoff).entries.map { KeyTombstone(it.key, it.value) }
+    }
+
+    private fun storeKeyTombstones(prefKey: String, incoming: Collection<KeyTombstone>) {
+        if (incoming.isEmpty()) return
+        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        val merged = readStringTimeMap(prefKey, cutoff).toMutableMap()
+        incoming.forEach { tomb ->
+            if (tomb.key.isNotBlank()) {
+                merged[tomb.key] = maxOf(merged[tomb.key] ?: 0L, tomb.time)
+            }
+        }
+        writeStringTimeMap(prefKey, merged)
+    }
+
+    private fun removeKeyTombstones(prefKey: String, keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val toRemove = keys.toSet()
+        val remaining = readStringTimeMap(prefKey, minTime = System.currentTimeMillis() - TOMBSTONE_TTL_MS)
+            .filterKeys { it !in toRemove }
+        writeStringTimeMap(prefKey, remaining)
+    }
+
+    private fun readStringTimeMap(prefKey: String, minTime: Long): Map<String, Long> {
+        val raw = prefs.getString(prefKey, "") ?: return emptyMap()
+        if (raw.isBlank()) return emptyMap()
+        val result = linkedMapOf<String, Long>()
+        raw.lineSequence().forEach { entry ->
+            val sep = entry.indexOf('|')
+            if (sep <= 0) return@forEach
+            val k = SyncWire.unescape(entry.substring(0, sep))
+            val time = entry.substring(sep + 1).toLongOrNull() ?: return@forEach
+            if (k.isNotBlank() && time >= minTime) result[k] = time
+        }
+        return result
+    }
+
+    private fun writeStringTimeMap(prefKey: String, map: Map<String, Long>) {
+        val encoded = map.entries.joinToString("\n") { "${SyncWire.escape(it.key)}|${it.value}" }
         prefs.edit().putString(prefKey, encoded).apply()
     }
 }

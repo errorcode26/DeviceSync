@@ -179,7 +179,11 @@ class SyncServer(
         return try {
             when {
                 request.method == "GET" && request.path == "/sync/manifest" -> {
-                    SyncProtocol.response(200, "text/plain", SyncWire.encode(SyncData.manifest(deviceName)))
+                    val manifest = synchronized(SyncEngine.stateLock) {
+                        SyncEngine.prepareLocal(ledger)
+                        SyncData.manifest(deviceName, ledger)
+                    }
+                    SyncProtocol.response(200, "text/plain", SyncWire.encode(manifest))
                 }
 
                 request.method == "POST" && request.path == "/sync/apply" -> {
