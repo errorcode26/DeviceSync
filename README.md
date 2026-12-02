@@ -91,7 +91,7 @@ DEVICESYNC_GITHUB_CLIENT_ID=your_oauth_client_id
 
 ### Commands
 ```bash
-# Unit tests (63 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
+# Unit tests (68 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
 ./gradlew :DeviceSync:testDebugUnitTest --no-daemon
 
 # Build plugin (.cs3) & generate plugins.json

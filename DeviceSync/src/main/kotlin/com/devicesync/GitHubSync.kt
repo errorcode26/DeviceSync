@@ -59,7 +59,7 @@ object GitHubSync {
     private class ConflictException(msg: String) : IllegalStateException(msg)
     private class NotFoundPushException(msg: String) : IllegalStateException(msg)
 
-    private val syncLock = Any()
+    private val syncLock get() = SyncEngine.stateLock
 
     data class ProfileSyncInfo(
         val accountIndex: Int,
@@ -800,6 +800,9 @@ object GitHubSync {
     ): SyncResult {
         val accountIdx = DataStoreHelper.selectedKeyIndex
         clearCache(context, accountIdx)
+        synchronized(syncLock) {
+            AutoSync.suppressChanges { SyncData.pruneOrphanHistoryEntries() }
+        }
         return syncNow(
             context = context,
             activity = activity,
@@ -1001,9 +1004,11 @@ object GitHubSync {
                     }
                     pluginsInstalled = pluginResult.first
                     errors += pluginResult.second
+                    // Catch any deletion made while plugins were installing.
+                    SyncEngine.prepareLocal(ledger)
                 }
             } else {
-                ledger.commit(SyncData.historyIds(), SyncData.bookmarkIds())
+                SyncEngine.commitLocalSnapshot(ledger)
             }
 
             val mergedLocal = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
@@ -1052,9 +1057,10 @@ object GitHubSync {
                         repo = ensurePrivateRepo(context, token, user, allowCached = false)
                             .getOrElse { return fail(it.message ?: "Could not verify private repo.") }
                     }
-                    // Conflict or 404 retry: re-fetch fresh without ETag and re-merge safely.
+                    // Two devices pushed around the same time: re-fetch and re-merge, keeping any fresh local deletes.
                     remote = fetchProfileFile(context, token, repo, accountIdx, useEtag = false)
                         .getOrElse { return fail(it.message ?: "Retry failed") }
+                    SyncEngine.prepareLocal(ledger)
                     val retryLocal = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
                     if (direction != SyncDirection.PUSH_ONLY) {
                         remote.payload?.let { latestRemote ->

@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.ui.WatchType
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE_BACKUP
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.RESULT_WATCH_STATE_DATA
 import com.lagradost.cloudstream3.utils.VIDEO_POS_DUR
@@ -39,18 +40,45 @@ object SyncData {
         val progressWritten: Int = 0,
     )
 
-    fun historyIdsOrNull(): Set<Int>? = runCatching {
-        DataStoreHelper.getAllResumeStateIds()?.toSet() ?: emptySet()
-    }.getOrNull()
+    fun historyIdsOrNull(): Set<Int>? = historyTimestampMap()?.keys
 
     fun historyIds(): Set<Int> = historyIdsOrNull().orEmpty()
 
-    fun bookmarkIdsOrNull(): Set<Int>? {
-        val raw = readBookmarkedDataSafe() ?: return null
-        return raw.mapNotNull { runCatching { it.id }.getOrNull() }.toSet()
+    /**
+     * Reads `(parentId -> updateTime)` for real Continue Watching entries.
+     * CloudStream Home drops any row missing a cached header, so we skip headless
+     * leftovers here too — otherwise they spread invisible "resume" state to other devices.
+     */
+    fun historyTimestampMap(): Map<Int, Long>? {
+        val ids = runCatching { DataStoreHelper.getAllResumeStateIds() }.getOrNull() ?: return null
+        val out = linkedMapOf<Int, Long>()
+        ids.forEach { id ->
+            if (id == 0) return@forEach
+            val resume = runCatching { DataStoreHelper.getLastWatched(id) }.getOrNull() ?: return@forEach
+            val header = readHeaderCache(id) ?: return@forEach
+            if (header.name.isBlank()) return@forEach
+            out[id] = resume.updateTime
+        }
+        return out
     }
 
+    fun bookmarkIdsOrNull(): Set<Int>? = bookmarkTimestampMap()?.keys
+
     fun bookmarkIds(): Set<Int> = bookmarkIdsOrNull().orEmpty()
+
+    /** Keep deletion tracking matched 1:1 with `readBookmarks()` by ignoring `WatchType.NONE` rows. */
+    fun bookmarkTimestampMap(): Map<Int, Long>? {
+        val raw = readBookmarkedDataSafe() ?: return null
+        val out = linkedMapOf<Int, Long>()
+        raw.forEach { data ->
+            val id = runCatching { data.id }.getOrNull() ?: return@forEach
+            if (id == 0) return@forEach
+            val state = runCatching { DataStoreHelper.getResultWatchState(id) }.getOrNull() ?: WatchType.NONE
+            if (state == WatchType.NONE) return@forEach
+            out[id] = data.bookmarkedTime
+        }
+        return out
+    }
 
     fun watchedEpisodeIdsOrNull(): Set<Int>? = runCatching {
         val folder = "${DataStoreHelper.currentAccount}/$VIDEO_WATCH_STATE"
@@ -58,7 +86,7 @@ object SyncData {
             ?.mapNotNull { key ->
                 runCatching {
                     val id = key.removePrefix("$folder/").toIntOrNull() ?: return@mapNotNull null
-                    if (DataStoreHelper.getVideoWatchState(id) == VideoWatchState.Watched) id else null
+                    if (id != 0 && DataStoreHelper.getVideoWatchState(id) == VideoWatchState.Watched) id else null
                 }.getOrNull()
             }
             ?.toSet()
@@ -76,15 +104,20 @@ object SyncData {
 
     /** Lightweight state fingerprint (no `.cs3` SHA-256 disk reads) for fast `304` idle checks. */
     fun quickSignature(): String = runCatching {
-        val inv = inventory()
-        val pluginVersionSum = installedPlugins().sumOf { it.first.version }
+        val histMap = historyTimestampMap().orEmpty()
+        val bmkMap = bookmarkTimestampMap().orEmpty()
+        val watIds = watchedEpisodeIds()
+        val plugins = installedPlugins()
+        val pluginVersionSum = plugins.sumOf { it.first.version }
         val posCount = runCatching {
             val folder = "${DataStoreHelper.currentAccount}/$VIDEO_POS_DUR"
             CloudStreamApp.getKeys(folder)?.size ?: 0
         }.getOrDefault(0)
-        val nht = newestHistoryTime()
-        val nbt = newestBookmarkTime()
-        "${DataStoreHelper.selectedKeyIndex}:${inv.history}:${inv.bookmarks}:${inv.watched}:${inv.plugins}:$pluginVersionSum:$posCount:$nht:$nbt"
+        val nht = histMap.values.maxOrNull() ?: 0L
+        val nbt = bmkMap.values.maxOrNull() ?: 0L
+        val histSum = histMap.keys.sumOf { it.toLong() }
+        val bmkSum = bmkMap.keys.sumOf { it.toLong() }
+        "${DataStoreHelper.selectedKeyIndex}:${histMap.size}:${bmkMap.size}:${watIds.size}:${plugins.size}:$pluginVersionSum:$posCount:$nht:$nbt:$histSum:$bmkSum"
     }.getOrElse { "" }
 
     fun snapshot(scope: SyncScope, deviceName: String, ledger: SyncLedger): SyncPayload {
@@ -172,17 +205,14 @@ object SyncData {
 
         plan.historyWrites.forEach { row ->
             try {
-                DataStoreHelper.setLastWatched(
-                    row.parentId,
-                    row.episodeId,
-                    row.episode,
-                    row.season,
-                    isFromDownload = row.isFromDownload,
-                    updateTime = row.updateTime,
-                )
+                if (row.parentId == 0) return@forEach
+                val existingHeader = readHeaderCache(row.parentId)
+                val resolvedName = row.name.takeIf { it.isNotBlank() } ?: existingHeader?.name.orEmpty()
+                // Don't create a headless ResumeWatching entry that Home Continue Watching will just hide.
+                if (resolvedName.isBlank()) return@forEach
 
-                val type = tvType(row.type)
-                if (type != null && row.name.isNotBlank()) {
+                val type = tvType(row.type) ?: existingHeader?.type ?: TvType.Others
+                if (row.name.isNotBlank()) {
                     CloudStreamApp.setKey(
                         DOWNLOAD_HEADER_CACHE,
                         row.parentId.toString(),
@@ -198,6 +228,15 @@ object SyncData {
                     )
                 }
 
+                DataStoreHelper.setLastWatched(
+                    row.parentId,
+                    row.episodeId,
+                    row.episode,
+                    row.season,
+                    isFromDownload = row.isFromDownload,
+                    updateTime = row.updateTime,
+                )
+
                 if (row.episodeId != null && row.duration >= 30_000L) {
                     DataStoreHelper.setViewPos(row.episodeId, row.position, row.duration)
                 }
@@ -210,8 +249,12 @@ object SyncData {
 
         plan.historyDeletes.forEach { id ->
             try {
+                val prevEpisodeId = runCatching { DataStoreHelper.getLastWatched(id)?.episodeId }.getOrNull()
                 DataStoreHelper.removeLastWatched(id)
                 CloudStreamApp.removeKey(DOWNLOAD_HEADER_CACHE, id.toString())
+                if (prevEpisodeId != null && prevEpisodeId != 0) {
+                    clearEpisodeProgress(prevEpisodeId)
+                }
                 historyDeleted++
             } catch (t: Throwable) {
                 errors += "History $id: ${t.message ?: "could not delete"}"
@@ -277,13 +320,17 @@ object SyncData {
 
         plan.episodeProgressWrites.forEach { row ->
             try {
-                if (row.duration >= 30_000L) {
+                if (row.episodeId != 0 && row.duration >= 30_000L) {
                     DataStoreHelper.setViewPos(row.episodeId, row.position, row.duration)
                     progressWritten++
                 }
             } catch (t: Throwable) {
                 errors += "Episode progress ${row.episodeId}: ${t.message ?: "could not write"}"
             }
+        }
+
+        plan.episodeProgressDeletes.forEach { epId ->
+            runCatching { clearEpisodeProgress(epId) }
         }
 
         return ApplyOutcome(
@@ -469,19 +516,48 @@ object SyncData {
         }
     }
 
+    private fun readHeaderCache(id: Int): DownloadObjects.DownloadHeaderCached? =
+        runCatching {
+            CloudStreamApp.getKeyClass(
+                "$DOWNLOAD_HEADER_CACHE/$id",
+                DownloadObjects.DownloadHeaderCached::class.java,
+            )
+        }.getOrNull() ?: runCatching {
+            CloudStreamApp.getKeyClass(
+                "$DOWNLOAD_HEADER_CACHE_BACKUP/$id",
+                DownloadObjects.DownloadHeaderCached::class.java,
+            )
+        }.getOrNull()
+
+    private fun clearEpisodeProgress(episodeId: Int) {
+        if (episodeId == 0) return
+        CloudStreamApp.removeKey("${DataStoreHelper.currentAccount}/$VIDEO_POS_DUR", episodeId.toString())
+    }
+
+    /** Cleans out broken headless Continue Watching rows that aren't shown on Home anyway. */
+    fun pruneOrphanHistoryEntries(): Int {
+        val ids = runCatching { DataStoreHelper.getAllResumeStateIds() }.getOrNull() ?: return 0
+        var pruned = 0
+        ids.forEach { id ->
+            val header = if (id == 0) null else readHeaderCache(id)
+            if (id == 0 || header == null || header.name.isBlank()) {
+                runCatching { DataStoreHelper.removeLastWatched(id) }
+                pruned++
+            }
+        }
+        return pruned
+    }
+
     private fun readHistory(): List<HistoryRecord> {
         val ids = runCatching { DataStoreHelper.getAllResumeStateIds() }.getOrNull() ?: return emptyList()
         return ids.mapNotNull { id ->
             runCatching {
+                if (id == 0) return@mapNotNull null
                 val resume = DataStoreHelper.getLastWatched(id) ?: return@mapNotNull null
-                // getKeyClass instead of the inline getKey: the app jar is built for JVM 11
-                // and this module targets 1.8, so inlining it is not allowed.
-                val header = runCatching {
-                    CloudStreamApp.getKeyClass(
-                        "$DOWNLOAD_HEADER_CACHE/$id",
-                        DownloadObjects.DownloadHeaderCached::class.java,
-                    )
-                }.getOrNull()
+                // CloudStream Home drops any Continue Watching item whose cached header is missing, so
+                // check the backup key too and skip headless ghosts rather than syncing them elsewhere.
+                val header = readHeaderCache(id) ?: return@mapNotNull null
+                if (header.name.isBlank()) return@mapNotNull null
                 val position = runCatching { DataStoreHelper.getViewPos(resume.episodeId) }.getOrNull()
 
                 HistoryRecord(
@@ -491,11 +567,11 @@ object SyncData {
                     season = resume.season,
                     updateTime = resume.updateTime,
                     isFromDownload = resume.isFromDownload,
-                    name = header?.name ?: "",
-                    url = header?.url ?: "",
-                    apiName = header?.apiName ?: "",
-                    type = header?.type?.name ?: "",
-                    poster = header?.poster,
+                    name = header.name,
+                    url = header.url,
+                    apiName = header.apiName,
+                    type = header.type?.name ?: "",
+                    poster = header.poster,
                     position = position?.position ?: 0L,
                     duration = position?.duration ?: 0L,
                 )
@@ -555,6 +631,7 @@ object SyncData {
             ?.mapNotNull { key ->
                 runCatching {
                     val epId = key.removePrefix("$folder/").toIntOrNull() ?: return@mapNotNull null
+                    if (epId == 0) return@mapNotNull null
                     val posDur = DataStoreHelper.getViewPos(epId) ?: return@mapNotNull null
                     if (posDur.duration < 30_000L) return@mapNotNull null
                     EpisodeProgressRecord(
@@ -618,8 +695,11 @@ object SyncData {
             ?.url
     }
 
-    private fun tvType(name: String): TvType? =
-        TvType.values().firstOrNull { it.name == name }
+    private fun tvType(name: String): TvType? {
+        val cleaned = name.trim()
+        if (cleaned.isEmpty()) return null
+        return TvType.values().firstOrNull { it.name.equals(cleaned, ignoreCase = true) }
+    }
 
     fun sha256(bytes: ByteArray): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)

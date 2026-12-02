@@ -529,5 +529,138 @@ class SyncMergeTest {
         val plan = MergePlanner.plan(localWithOlderDelete, remoteAfterReadd)
         assertEquals(1, plan.bookmarksAdded)
         assertEquals(77, plan.bookmarkWrites.single().id)
+        assertTrue(plan.bookmarkTombstonesToStore.isEmpty())
+    }
+
+    @Test
+    fun `merge respects local history and bookmark tombstones against older cloud rows`() {
+        val local = SyncPayload(
+            history = listOf(history(2, 1_500L)),
+            bookmarks = listOf(bookmark(6, 1_500L)),
+            historyTombstones = listOf(Tombstone(1, 2_000L)),
+            bookmarkTombstones = listOf(Tombstone(5, 2_000L)),
+        )
+        val remote = SyncPayload(
+            history = listOf(history(1, 1_000L), history(2, 1_500L), history(3, 1_800L)),
+            bookmarks = listOf(bookmark(5, 1_000L), bookmark(6, 1_500L), bookmark(7, 1_800L)),
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+
+        // Show 1 and Bookmark 5 were deleted locally after remote's copy, so cloud cannot bring them back.
+        assertEquals(listOf(3), plan.historyWrites.map { it.parentId })
+        assertEquals(1, plan.historyAdded)
+        assertTrue(plan.historyDeletes.isEmpty())
+
+        assertEquals(listOf(7), plan.bookmarkWrites.map { it.id })
+        assertEquals(1, plan.bookmarksAdded)
+        assertTrue(plan.bookmarkDeletes.isEmpty())
+    }
+
+    @Test
+    fun `deleting show suppresses and cleans up its episode resume progress unless another show shares it`() {
+        val localDeletedShow = SyncPayload(
+            historyTombstones = listOf(Tombstone(1, 2_000L)),
+            episodeProgress = listOf(EpisodeProgressRecord(55, 400_000L, 1_800_000L)),
+        )
+        val remoteStillHasShow = SyncPayload(
+            history = listOf(history(1, 1_000L, episodeId = 55)),
+            episodeProgress = listOf(EpisodeProgressRecord(55, 600_000L, 1_800_000L)),
+        )
+
+        val localPlan = MergePlanner.plan(localDeletedShow, remoteStillHasShow)
+        assertTrue(localPlan.historyWrites.isEmpty())
+        assertTrue(localPlan.episodeProgressWrites.isEmpty())
+        assertEquals(listOf(55), localPlan.episodeProgressDeletes)
+
+        // Reverse direction: remote tombstoned show 1, so local deletes show 1 and clears its episode bar.
+        val localStillHasShow = SyncPayload(
+            history = listOf(history(1, 1_000L, episodeId = 55)),
+            episodeProgress = listOf(EpisodeProgressRecord(55, 400_000L, 1_800_000L)),
+        )
+        val remoteDeletedShow = SyncPayload(
+            historyTombstones = listOf(Tombstone(1, 2_000L)),
+        )
+        val remotePlan = MergePlanner.plan(localStillHasShow, remoteDeletedShow)
+        assertEquals(listOf(1), remotePlan.historyDeletes)
+        assertEquals(listOf(55), remotePlan.episodeProgressDeletes)
+
+        // If active show 2 still points at episode 55, don't clear it.
+        val localWithSharedEp = localStillHasShow.copy(
+            history = listOf(history(1, 1_000L, episodeId = 55), history(2, 3_000L, episodeId = 55)),
+        )
+        val sharedPlan = MergePlanner.plan(localWithSharedEp, remoteDeletedShow)
+        assertEquals(listOf(1), sharedPlan.historyDeletes)
+        assertTrue(sharedPlan.episodeProgressDeletes.isEmpty())
+    }
+
+    @Test
+    fun `two devices converge cleanly when one adds and the other deletes concurrently`() {
+        // Cloud initially has shows 1 and 2 from earlier sync. Device A adds show 3 (pushes first),
+        // while Device B simultaneously deletes show 1 (hits conflict and retries against cloud).
+        val cloudAfterA = SyncPayload(
+            history = listOf(history(1, 1_000L), history(2, 1_000L), history(3, 1_900L)),
+        )
+        val deviceBLocalBefore = SyncPayload(
+            history = listOf(history(2, 1_000L)),
+            historyTombstones = listOf(Tombstone(1, 2_000L)),
+        )
+
+        // B merges cloudAfterA -> pulls show 3 and keeps show 1 deleted.
+        val planOnB = MergePlanner.plan(deviceBLocalBefore, cloudAfterA)
+        assertEquals(listOf(3), planOnB.historyWrites.map { it.parentId })
+        assertTrue(planOnB.historyWrites.none { it.parentId == 1 })
+
+        // Cloud after B uploads: [2, 3] + tombstone 1@2000. Now A syncs with cloud:
+        val cloudAfterB = SyncPayload(
+            history = listOf(history(2, 1_000L), history(3, 1_900L)),
+            historyTombstones = listOf(Tombstone(1, 2_000L)),
+        )
+        val deviceALocal = SyncPayload(
+            history = listOf(history(1, 1_000L), history(2, 1_000L), history(3, 1_900L)),
+        )
+        val planOnA = MergePlanner.plan(deviceALocal, cloudAfterB)
+        assertEquals(listOf(1), planOnA.historyDeletes)
+        assertTrue(planOnA.historyWrites.isEmpty())
+    }
+
+    @Test
+    fun `stale remote tombstone is dropped when newer remote row wins`() {
+        val local = SyncPayload()
+        val remote = SyncPayload(
+            history = listOf(history(9, 4_000L)),
+            historyTombstones = listOf(Tombstone(9, 2_000L)),
+            bookmarks = listOf(bookmark(10, 4_000L)),
+            bookmarkTombstones = listOf(Tombstone(10, 2_000L)),
+        )
+
+        val plan = MergePlanner.plan(local, remote)
+        assertEquals(listOf(9), plan.historyWrites.map { it.parentId })
+        assertTrue(plan.historyTombstonesToStore.isEmpty())
+        assertEquals(listOf(10), plan.bookmarkWrites.map { it.id })
+        assertTrue(plan.bookmarkTombstonesToStore.isEmpty())
+    }
+
+    @Test
+    fun `reconcileCollection beats clock skew on deletion and prunes obsolete tombstones`() {
+        val added = mutableListOf<Tombstone>()
+        val removed = mutableListOf<Int>()
+
+        // Show 10 was synced from a phone whose clock was ahead (t=9000), while TV clock is at 5000.
+        // Removing Show 10 on TV must stamp >= 9000 so phone doesn't push it back;
+        // meanwhile Show 20 was deleted at 3000 and re-watched at 6000, so its dead tombstone is cleaned up.
+        SyncEngine.reconcileCollection(
+            now = 5_000L,
+            currentIds = setOf(20),
+            currentTimes = mapOf(20 to 6_000L),
+            knownIds = setOf(10, 20),
+            previousTimes = mapOf(10 to 9_000L, 20 to 2_000L),
+            existingTombstones = listOf(Tombstone(20, 3_000L)),
+            addTombstones = { added.addAll(it) },
+            removeTombstones = { removed.addAll(it) },
+        )
+
+        assertEquals(listOf(Tombstone(10, 9_000L)), added)
+        assertEquals(listOf(20), removed)
     }
 }

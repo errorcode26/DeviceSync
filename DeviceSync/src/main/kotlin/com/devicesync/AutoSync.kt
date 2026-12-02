@@ -161,16 +161,21 @@ object AutoSync {
         }
 
         val prefs = appCtx.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPrefs, key ->
             if (key == null || isSuppressed()) return@OnSharedPreferenceChangeListener
+            val keyRemoved = !sharedPrefs.contains(key)
             when {
                 key.contains("/$VIDEO_WATCH_STATE/") ||
                     key.contains("/$RESULT_WATCH_STATE/") ||
                     key.contains("/$RESULT_WATCH_STATE_DATA/") -> {
                     onLocalMutation(isDiscreteAction = true)
                 }
-                key.contains("/$VIDEO_POS_DUR/") ||
-                    key.contains("/$RESULT_RESUME_WATCHING/") -> {
+                key.contains("/$RESULT_RESUME_WATCHING/") -> {
+                    // Removing a show from Continue Watching deletes the key; push that right away
+                    // like other discrete edits, while regular playback ticks still batch slowly.
+                    onLocalMutation(isDiscreteAction = keyRemoved)
+                }
+                key.contains("/$VIDEO_POS_DUR/") -> {
                     onLocalMutation(isDiscreteAction = false)
                 }
                 (key == PLUGINS_KEY || key == REPOSITORIES_KEY) &&

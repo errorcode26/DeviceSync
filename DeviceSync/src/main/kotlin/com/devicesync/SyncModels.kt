@@ -492,23 +492,24 @@ data class MergePlan(
     val watchedTombstonesToStore: List<Tombstone> = emptyList(),
     val watchedAdded: Int = 0,
     val progressUpdated: Int = 0,
+    val episodeProgressDeletes: List<Int> = emptyList(),
 ) {
     val isEmpty: Boolean
         get() = historyWrites.isEmpty() && historyDeletes.isEmpty() &&
             bookmarkWrites.isEmpty() && bookmarkDeletes.isEmpty() &&
             pluginsToInstall.isEmpty() && reposToAdd.isEmpty() &&
             watchedWrites.isEmpty() && watchedDeletes.isEmpty() &&
-            episodeProgressWrites.isEmpty()
+            episodeProgressWrites.isEmpty() && episodeProgressDeletes.isEmpty()
 }
 
 /**
- * Decides what a device has to change to reach the union of both sides.
- * Newest write wins; deletions only win over older data.
+ * Merges local state with remote state using last-write-wins + tombstones so deletions stick.
  */
 object MergePlanner {
 
     fun plan(local: SyncPayload, remote: SyncPayload): MergePlan {
         val localHistory = local.history.associateBy { it.parentId }
+        val localHistoryTombstones = local.historyTombstones.associateBy { it.id }
         val incomingHistory = remote.history
             .groupBy { it.parentId }
             .mapValues { (_, rows) -> rows.maxByOrNull { it.updateTime }!! }
@@ -517,11 +518,21 @@ object MergePlanner {
         var historyAdded = 0
         var historyUpdated = 0
         val writtenHistory = mutableSetOf<Int>()
+        val suppressedHistory = mutableSetOf<Int>()
 
         incomingHistory.forEach { (id, record) ->
-            val tomb = remote.historyTombstones.firstOrNull { it.id == id }
-            // The peer deleted this item after the copy it is sending us.
-            if (tomb != null && tomb.time >= record.updateTime) return@forEach
+            val remoteTomb = remote.historyTombstones.firstOrNull { it.id == id }
+            if (remoteTomb != null && remoteTomb.time >= record.updateTime) {
+                suppressedHistory += id
+                return@forEach
+            }
+
+            // If we deleted this show locally after the remote timestamp, don't let the cloud copy resurrect it.
+            val localTomb = localHistoryTombstones[id]
+            if (localTomb != null && localTomb.time >= record.updateTime) {
+                suppressedHistory += id
+                return@forEach
+            }
 
             val mine = localHistory[id]
             when {
@@ -544,10 +555,11 @@ object MergePlanner {
             if (mine.updateTime <= tomb.time) tomb.id else null
         }.distinct()
 
-        val keptHistory = localHistory.keys - historyDeletes.toSet()
-        val historyTombstonesToStore = remote.historyTombstones.filter { it.id !in keptHistory }
+        val liveHistory = (localHistory.keys - historyDeletes.toSet()) + writtenHistory
+        val historyTombstonesToStore = remote.historyTombstones.filter { it.id !in liveHistory }
 
         val localBookmarks = local.bookmarks.associateBy { it.id }
+        val localBookmarkTombstones = local.bookmarkTombstones.associateBy { it.id }
         val incomingBookmarks = remote.bookmarks
             .groupBy { it.id }
             .mapValues { (_, rows) -> rows.maxByOrNull { it.bookmarkedTime }!! }
@@ -558,8 +570,12 @@ object MergePlanner {
         val writtenBookmarks = mutableSetOf<Int>()
 
         incomingBookmarks.forEach { (id, record) ->
-            val tomb = remote.bookmarkTombstones.firstOrNull { it.id == id }
-            if (tomb != null && tomb.time >= record.bookmarkedTime) return@forEach
+            val remoteTomb = remote.bookmarkTombstones.firstOrNull { it.id == id }
+            if (remoteTomb != null && remoteTomb.time >= record.bookmarkedTime) return@forEach
+
+            // Respect our own local bookmark deletes too so un-bookmarked items don't bounce right back.
+            val localTomb = localBookmarkTombstones[id]
+            if (localTomb != null && localTomb.time >= record.bookmarkedTime) return@forEach
 
             val mine = localBookmarks[id]
             when {
@@ -582,8 +598,8 @@ object MergePlanner {
             if (mine.bookmarkedTime <= tomb.time) tomb.id else null
         }.distinct()
 
-        val keptBookmarks = localBookmarks.keys - bookmarkDeletes.toSet()
-        val bookmarkTombstonesToStore = remote.bookmarkTombstones.filter { it.id !in keptBookmarks }
+        val liveBookmarks = (localBookmarks.keys - bookmarkDeletes.toSet()) + writtenBookmarks
+        val bookmarkTombstonesToStore = remote.bookmarkTombstones.filter { it.id !in liveBookmarks }
 
         val localPlugins = local.plugins.associateBy { it.internalName }
         val pluginsToInstall = remote.plugins.filter { candidate ->
@@ -631,12 +647,27 @@ object MergePlanner {
             if (mine.updatedAt <= tomb.time) tomb.id else null
         }.distinct()
 
-        val keptWatched = localWatched.keys - watchedDeletes.toSet()
-        val watchedTombstonesToStore = remote.watchedTombstones.filter { it.id !in keptWatched }
+        val liveWatched = (localWatched.keys - watchedDeletes.toSet()) + writtenWatched
+        val watchedTombstonesToStore = remote.watchedTombstones.filter { it.id !in liveWatched }
+
+        // If a show was removed from Continue Watching (here or on the peer), don't let its episode
+        // resume progress leak back in and make the show look half-watched when opened.
+        val activeHistoryEpisodes = buildSet {
+            (localHistory.keys - historyDeletes.toSet()).forEach { id ->
+                localHistory[id]?.episodeId?.let { add(it) }
+            }
+            historyWrites.forEach { it.episodeId?.let { ep -> add(ep) } }
+        }
+        val deletedHistoryEpisodes = buildSet {
+            historyDeletes.forEach { id -> localHistory[id]?.episodeId?.let { add(it) } }
+            (suppressedHistory + historyDeletes).forEach { id ->
+                incomingHistory[id]?.episodeId?.let { add(it) }
+            }
+        } - activeHistoryEpisodes
 
         val localProgress = local.episodeProgress.associateBy { it.episodeId }
         val incomingProgress = remote.episodeProgress
-            .filter { it.duration >= 30_000L && it.position >= 0L }
+            .filter { it.episodeId !in deletedHistoryEpisodes && it.duration >= 30_000L && it.position >= 0L }
             .groupBy { it.episodeId }
             .mapValues { (_, rows) ->
                 rows.maxByOrNull { it.position.toDouble() / it.duration.coerceAtLeast(1L) }!!
@@ -658,6 +689,7 @@ object MergePlanner {
                 }
             }
         }
+        val episodeProgressDeletes = (localProgress.keys intersect deletedHistoryEpisodes).toList()
 
         return MergePlan(
             historyWrites = historyWrites,
@@ -678,6 +710,7 @@ object MergePlanner {
             watchedTombstonesToStore = watchedTombstonesToStore,
             watchedAdded = watchedAdded,
             progressUpdated = progressUpdated,
+            episodeProgressDeletes = episodeProgressDeletes,
         )
     }
 }

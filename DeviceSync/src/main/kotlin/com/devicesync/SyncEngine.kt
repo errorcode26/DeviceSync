@@ -14,32 +14,58 @@ import java.net.URLEncoder
  */
 object SyncEngine {
 
-    /** Turns items that vanished since the last sync into tombstones and timestamps newly watched episodes. */
+    // Shared lock across Cloud Sync and Local Wi-Fi Sync so they don't step on each other's DataStore/ledger writes.
+    internal val stateLock = Any()
+
+    /**
+     * Checks what disappeared since the last sync so deletions propagate as tombstones,
+     * timestamps newly watched episodes, and clears old tombstones if items came back newer.
+     */
     fun prepareLocal(
         ledger: SyncLedger,
         now: Long = System.currentTimeMillis(),
-        currentHistoryIds: Set<Int>? = SyncData.historyIdsOrNull(),
-        currentBookmarkIds: Set<Int>? = SyncData.bookmarkIdsOrNull(),
-        currentWatchedIds: Set<Int>? = SyncData.watchedEpisodeIdsOrNull(),
+        currentHistoryIds: Set<Int>? = null,
+        currentBookmarkIds: Set<Int>? = null,
+        currentWatchedIds: Set<Int>? = null,
+        currentHistoryTimes: Map<Int, Long>? = null,
+        currentBookmarkTimes: Map<Int, Long>? = null,
     ) {
-        if (currentHistoryIds != null) {
-            val deletedHistory = ledger.knownHistory() - currentHistoryIds
-            if (deletedHistory.isNotEmpty()) ledger.addHistoryTombstones(deletedHistory, now)
-        }
+        val histTimes = currentHistoryTimes ?: if (currentHistoryIds == null) runCatching { SyncData.historyTimestampMap() }.getOrNull() else null
+        val resolvedHistIds = currentHistoryIds ?: histTimes?.keys ?: runCatching { SyncData.historyIdsOrNull() }.getOrNull()
+        reconcileCollection(
+            now = now,
+            currentIds = resolvedHistIds,
+            currentTimes = histTimes,
+            knownIds = ledger.knownHistory(),
+            previousTimes = ledger.historyTimes(),
+            existingTombstones = ledger.historyTombstones(),
+            addTombstones = ledger::storeHistoryTombstones,
+            removeTombstones = ledger::removeHistoryTombstones,
+        )
 
-        if (currentBookmarkIds != null) {
-            val deletedBookmarks = ledger.knownBookmarks() - currentBookmarkIds
-            if (deletedBookmarks.isNotEmpty()) ledger.addBookmarkTombstones(deletedBookmarks, now)
-        }
+        val bmkTimes = currentBookmarkTimes ?: if (currentBookmarkIds == null) runCatching { SyncData.bookmarkTimestampMap() }.getOrNull() else null
+        val resolvedBmkIds = currentBookmarkIds ?: bmkTimes?.keys ?: runCatching { SyncData.bookmarkIdsOrNull() }.getOrNull()
+        reconcileCollection(
+            now = now,
+            currentIds = resolvedBmkIds,
+            currentTimes = bmkTimes,
+            knownIds = ledger.knownBookmarks(),
+            previousTimes = ledger.bookmarkTimes(),
+            existingTombstones = ledger.bookmarkTombstones(),
+            addTombstones = ledger::storeBookmarkTombstones,
+            removeTombstones = ledger::removeBookmarkTombstones,
+        )
 
-        if (currentWatchedIds != null) {
+        val watchedIds = currentWatchedIds ?: runCatching { SyncData.watchedEpisodeIdsOrNull() }.getOrNull()
+        if (watchedIds != null) {
             val knownWatched = ledger.watchedTimes().toMutableMap()
-            val unmarkedWatched = knownWatched.keys - currentWatchedIds
+            val unmarkedWatched = knownWatched.keys - watchedIds
             if (unmarkedWatched.isNotEmpty()) {
-                ledger.addWatchedTombstones(unmarkedWatched, now)
+                val tombs = unmarkedWatched.map { id -> Tombstone(id, maxOf(now, knownWatched[id] ?: 0L)) }
+                ledger.storeWatchedTombstones(tombs)
                 unmarkedWatched.forEach { knownWatched.remove(it) }
             }
-            val newlyMarkedWatched = currentWatchedIds - knownWatched.keys
+            val newlyMarkedWatched = watchedIds - knownWatched.keys
             if (newlyMarkedWatched.isNotEmpty()) {
                 newlyMarkedWatched.forEach { knownWatched[it] = now }
                 ledger.removeWatchedTombstones(newlyMarkedWatched)
@@ -50,6 +76,34 @@ object SyncEngine {
         }
     }
 
+    internal fun reconcileCollection(
+        now: Long,
+        currentIds: Set<Int>?,
+        currentTimes: Map<Int, Long>?,
+        knownIds: Set<Int>,
+        previousTimes: Map<Int, Long>,
+        existingTombstones: List<Tombstone>,
+        addTombstones: (Collection<Tombstone>) -> Unit,
+        removeTombstones: (Collection<Int>) -> Unit,
+    ) {
+        if (currentIds == null) return
+
+        val missing = knownIds - currentIds
+        if (missing.isNotEmpty()) {
+            // Stamp deletes at least as high as the item's last-seen timestamp so minor TV/phone
+            // clock drift never causes an older item on a peer to overwrite our deletion.
+            addTombstones(missing.map { id -> Tombstone(id, maxOf(now, previousTimes[id] ?: 0L)) })
+        }
+
+        if (currentTimes != null && existingTombstones.isNotEmpty()) {
+            val superseded = existingTombstones.mapNotNull { tomb ->
+                val liveTime = currentTimes[tomb.id] ?: return@mapNotNull null
+                if (liveTime > tomb.time) tomb.id else null
+            }
+            if (superseded.isNotEmpty()) removeTombstones(superseded)
+        }
+    }
+
     /** Persists merge tombstones and updates known IDs/timestamps after applying [plan]. */
     fun commitMerge(ledger: SyncLedger, plan: MergePlan) {
         ledger.storeHistoryTombstones(plan.historyTombstonesToStore)
@@ -57,9 +111,34 @@ object SyncEngine {
         ledger.recordWatched(plan.watchedWrites)
         ledger.forgetWatched(plan.watchedDeletes)
         ledger.storeWatchedTombstones(plan.watchedTombstonesToStore)
-        val historyIds = SyncData.historyIdsOrNull() ?: ledger.knownHistory()
-        val bookmarkIds = SyncData.bookmarkIdsOrNull() ?: ledger.knownBookmarks()
-        ledger.commit(historyIds, bookmarkIds)
+        commitLocalSnapshot(ledger)
+    }
+
+    /** Saves current live history/bookmark IDs + timestamps and clears any dead tombstones they beat. */
+    fun commitLocalSnapshot(ledger: SyncLedger) {
+        val histTimes = runCatching { SyncData.historyTimestampMap() }.getOrNull()
+        val bmkTimes = runCatching { SyncData.bookmarkTimestampMap() }.getOrNull()
+        val histMap = histTimes ?: (runCatching { SyncData.historyIdsOrNull() }.getOrNull() ?: ledger.knownHistory())
+            .associateWith { ledger.historyTimes()[it] ?: 0L }
+        val bmkMap = bmkTimes ?: (runCatching { SyncData.bookmarkIdsOrNull() }.getOrNull() ?: ledger.knownBookmarks())
+            .associateWith { ledger.bookmarkTimes()[it] ?: 0L }
+
+        if (histTimes != null) {
+            val staleHist = ledger.historyTombstones().mapNotNull { t ->
+                val live = histTimes[t.id] ?: return@mapNotNull null
+                if (live > t.time) t.id else null
+            }
+            if (staleHist.isNotEmpty()) ledger.removeHistoryTombstones(staleHist)
+        }
+        if (bmkTimes != null) {
+            val staleBmk = ledger.bookmarkTombstones().mapNotNull { t ->
+                val live = bmkTimes[t.id] ?: return@mapNotNull null
+                if (live > t.time) t.id else null
+            }
+            if (staleBmk.isNotEmpty()) ledger.removeBookmarkTombstones(staleBmk)
+        }
+
+        ledger.commitWithTimes(histMap, bmkMap)
     }
 
     fun syncAsGuest(
@@ -85,8 +164,10 @@ object SyncEngine {
         if (!scope.any) return fail("Pick at least one thing to sync.")
 
         try {
-            prepareLocal(ledger)
-            val local = SyncData.snapshot(scope, deviceName, ledger)
+            val local = synchronized(stateLock) {
+                prepareLocal(ledger)
+                SyncData.snapshot(scope, deviceName, ledger)
+            }
 
             onProgress("Contacting the other device...", 0.05f)
             val manifestResult = SyncHttp.getResult(
@@ -190,8 +271,12 @@ object SyncEngine {
                     ?: return fail("The other device sent unexpected data.")
 
                 onProgress("Applying changes...", 0.8f)
-                val plan = MergePlanner.plan(local, remote.filtered(scope))
-                val outcome = SyncData.apply(plan)
+                val (plan, outcome, reposAddedAndErrors) = synchronized(stateLock) {
+                    val computed = MergePlanner.plan(local, remote.filtered(scope))
+                    val applied = SyncData.apply(computed)
+                    commitMerge(ledger, computed)
+                    Triple(computed, applied, SyncData.addRepositories(computed.reposToAdd))
+                }
 
                 historyAdded = plan.historyAdded
                 historyUpdated = plan.historyUpdated
@@ -206,13 +291,10 @@ object SyncEngine {
                 errors += outcome.errors
                 errors += remote.warnings.take(5)
 
-                val repoResult = SyncData.addRepositories(plan.reposToAdd)
-                reposAdded = repoResult.first
-                errors += repoResult.second
-
-                commitMerge(ledger, plan)
+                reposAdded = reposAddedAndErrors.first
+                errors += reposAddedAndErrors.second
             } else {
-                ledger.commit(SyncData.historyIds(), SyncData.bookmarkIds())
+                synchronized(stateLock) { commitLocalSnapshot(ledger) }
             }
 
             onProgress("Finishing...", 0.97f)
@@ -262,45 +344,47 @@ object SyncEngine {
             return SyncResult(ok = false, message = it) to ""
         }
 
-        try {
-            prepareLocal(ledger)
-            onProgress("Reading this device's data...", 0.2f)
-            val local = SyncData.snapshot(scope, deviceName, ledger)
+        return try {
+            synchronized(stateLock) {
+                prepareLocal(ledger)
+                onProgress("Reading this device's data...", 0.2f)
+                val local = SyncData.snapshot(scope, deviceName, ledger)
 
-            onProgress("Merging history and bookmarks...", 0.55f)
-            val plan = MergePlanner.plan(local, incoming.filtered(scope))
-            val outcome = SyncData.apply(plan)
+                onProgress("Merging history and bookmarks...", 0.55f)
+                val plan = MergePlanner.plan(local, incoming.filtered(scope))
+                val outcome = SyncData.apply(plan)
 
-            val repoResult = SyncData.addRepositories(plan.reposToAdd)
+                val repoResult = SyncData.addRepositories(plan.reposToAdd)
 
-            commitMerge(ledger, plan)
+                commitMerge(ledger, plan)
 
-            val errors = buildList {
-                addAll(outcome.errors)
-                addAll(repoResult.second)
-                addAll(incoming.warnings.take(5))
+                val errors = buildList {
+                    addAll(outcome.errors)
+                    addAll(repoResult.second)
+                    addAll(incoming.warnings.take(5))
+                }
+
+                val result = SyncResult(
+                    ok = true,
+                    durationMs = System.currentTimeMillis() - started,
+                    historyAdded = plan.historyAdded,
+                    historyUpdated = plan.historyUpdated,
+                    historyDeleted = outcome.historyDeleted,
+                    bookmarksAdded = plan.bookmarksAdded,
+                    bookmarksUpdated = plan.bookmarksUpdated,
+                    bookmarksDeleted = outcome.bookmarksDeleted,
+                    reposAdded = repoResult.first,
+                    peerDevice = incoming.device,
+                    peerWasNew = incoming.isNewDevice,
+                    errors = errors,
+                    watchedAdded = plan.watchedAdded,
+                    watchedDeleted = outcome.watchedDeleted,
+                    progressUpdated = outcome.progressWritten,
+                )
+
+                onProgress("Sending this device's data back...", 0.9f)
+                result to SyncWire.encode(local)
             }
-
-            val result = SyncResult(
-                ok = true,
-                durationMs = System.currentTimeMillis() - started,
-                historyAdded = plan.historyAdded,
-                historyUpdated = plan.historyUpdated,
-                historyDeleted = outcome.historyDeleted,
-                bookmarksAdded = plan.bookmarksAdded,
-                bookmarksUpdated = plan.bookmarksUpdated,
-                bookmarksDeleted = outcome.bookmarksDeleted,
-                reposAdded = repoResult.first,
-                peerDevice = incoming.device,
-                peerWasNew = incoming.isNewDevice,
-                errors = errors,
-                watchedAdded = plan.watchedAdded,
-                watchedDeleted = outcome.watchedDeleted,
-                progressUpdated = outcome.progressWritten,
-            )
-
-            onProgress("Sending this device's data back...", 0.9f)
-            return result to SyncWire.encode(local)
         } catch (t: Throwable) {
             return SyncResult(
                 ok = false,

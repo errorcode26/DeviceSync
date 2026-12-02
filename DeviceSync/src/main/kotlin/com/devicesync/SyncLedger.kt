@@ -21,6 +21,8 @@ class SyncLedger(
         private const val PREFS = "devicesync_ledger"
         private const val KEY_HISTORY = "known_history"
         private const val KEY_BOOKMARKS = "known_bookmarks"
+        private const val KEY_HISTORY_TIMES = "known_history_times"
+        private const val KEY_BOOKMARK_TIMES = "known_bookmark_times"
         private const val KEY_WATCHED_TIMES = "known_watched_times"
         private const val KEY_HISTORY_TOMBSTONES = "history_tombstones"
         private const val KEY_BOOKMARK_TOMBSTONES = "bookmark_tombstones"
@@ -46,6 +48,18 @@ class SyncLedger(
     fun historyTombstones(): List<Tombstone> = readTombstones(key(KEY_HISTORY_TOMBSTONES))
 
     fun bookmarkTombstones(): List<Tombstone> = readTombstones(key(KEY_BOOKMARK_TOMBSTONES))
+
+    fun historyTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_HISTORY_TIMES), minTime = 0L)
+
+    fun bookmarkTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_BOOKMARK_TIMES), minTime = 0L)
+
+    fun setHistoryTimes(times: Map<Int, Long>) {
+        writeIdTimeMap(key(KEY_HISTORY_TIMES), times)
+    }
+
+    fun setBookmarkTimes(times: Map<Int, Long>) {
+        writeIdTimeMap(key(KEY_BOOKMARK_TIMES), times)
+    }
 
     fun watchedTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_WATCHED_TIMES), minTime = 0L)
 
@@ -98,12 +112,24 @@ class SyncLedger(
         storeTombstones(key(KEY_WATCHED_TOMBSTONES), tombstones)
     }
 
+    fun removeHistoryTombstones(ids: Collection<Int>) {
+        removeTombstones(key(KEY_HISTORY_TOMBSTONES), ids)
+    }
+
+    fun removeBookmarkTombstones(ids: Collection<Int>) {
+        removeTombstones(key(KEY_BOOKMARK_TOMBSTONES), ids)
+    }
+
     fun removeWatchedTombstones(ids: Collection<Int>) {
+        removeTombstones(key(KEY_WATCHED_TOMBSTONES), ids)
+    }
+
+    private fun removeTombstones(prefKey: String, ids: Collection<Int>) {
         if (ids.isEmpty()) return
         val toRemove = ids.toSet()
-        val remaining = readIdTimeMap(key(KEY_WATCHED_TOMBSTONES), minTime = System.currentTimeMillis() - TOMBSTONE_TTL_MS)
+        val remaining = readIdTimeMap(prefKey, minTime = System.currentTimeMillis() - TOMBSTONE_TTL_MS)
             .filterKeys { it !in toRemove }
-        writeIdTimeMap(key(KEY_WATCHED_TOMBSTONES), remaining)
+        writeIdTimeMap(prefKey, remaining)
     }
 
     fun commit(historyIds: Set<Int>, bookmarkIds: Set<Int>) {
@@ -113,11 +139,19 @@ class SyncLedger(
             .apply()
     }
 
+    fun commitWithTimes(historyTimes: Map<Int, Long>, bookmarkTimes: Map<Int, Long>) {
+        commit(historyTimes.keys, bookmarkTimes.keys)
+        setHistoryTimes(historyTimes)
+        setBookmarkTimes(bookmarkTimes)
+    }
+
     /** Clears only this account's ledger, never the other profiles. */
     fun reset() {
         prefs.edit()
             .remove(key(KEY_HISTORY))
             .remove(key(KEY_BOOKMARKS))
+            .remove(key(KEY_HISTORY_TIMES))
+            .remove(key(KEY_BOOKMARK_TIMES))
             .remove(key(KEY_WATCHED_TIMES))
             .remove(key(KEY_HISTORY_TOMBSTONES))
             .remove(key(KEY_BOOKMARK_TOMBSTONES))
