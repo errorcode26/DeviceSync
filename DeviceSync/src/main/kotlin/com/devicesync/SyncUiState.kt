@@ -64,6 +64,8 @@ internal data class UiState(
     val cloudStartingAuth: Boolean = false,
     val showPatInput: Boolean = false,
     val patInput: String = "",
+    val tokenDropUrl: String? = null,
+    val tokenDropNote: String? = null,
     val cloudPreview: SyncPreview? = null,
     val cloudPreviewLoading: Boolean = false,
     val cloudSyncing: Boolean = false,
@@ -72,6 +74,9 @@ internal data class UiState(
     val cloudResult: SyncResult? = null,
     val cloudError: String? = null,
     val localProfiles: List<GitHubSync.ProfileSyncInfo> = emptyList(),
+    val selfDeviceId: String = "",
+    val deviceLabelInput: String = "",
+    val showDeviceRename: Boolean = false,
 ) {
     val anySyncing: Boolean get() = syncing || cloudSyncing
 }
@@ -91,11 +96,21 @@ internal class SyncUiController(
     private var closed = false
     private var scanGeneration = 0
     private var authGeneration = 0
+    private var tokenDropGeneration = 0
+    private var tokenDropServer: LocalTokenDropServer? = null
 
     fun start() {
         val account = runCatching { GitHubSync.accountState(activity) }.getOrNull()
         val profiles = runCatching { GitHubSync.localProfiles(activity) }.getOrElse { emptyList() }
-        state.value = state.value.copy(cloudAccount = account, localProfiles = profiles)
+        val devId = runCatching { GitHubSync.deviceId(activity) }.getOrDefault("")
+        val customLabel = runCatching { GitHubSync.customDeviceName(activity) }.getOrDefault("")
+        runCatching { GitHubSync.deviceName(activity) }
+        state.value = state.value.copy(
+            cloudAccount = account,
+            localProfiles = profiles,
+            selfDeviceId = devId,
+            deviceLabelInput = customLabel,
+        )
         refreshLocalSummary()
         if (account?.signedIn == true) {
             loadCloudPreview(clearFirst = true)
@@ -119,6 +134,7 @@ internal class SyncUiController(
     fun stop() {
         closed = true
         authGeneration++
+        stopTokenDropServer()
         ticker?.let { handler.removeCallbacks(it) }
         ticker = null
         SyncSession.stop()
@@ -166,6 +182,9 @@ internal class SyncUiController(
         if (current.tab == MainTab.CLOUD && current.deviceFlow != null) {
             authGeneration++
         }
+        if (current.tab == MainTab.CLOUD && current.showPatInput) {
+            stopTokenDropServer()
+        }
 
         state.value = current.copy(
             tab = tab,
@@ -175,6 +194,9 @@ internal class SyncUiController(
             error = null,
             deviceFlow = null,
             cloudStartingAuth = false,
+            showPatInput = if (current.tab == MainTab.CLOUD) false else current.showPatInput,
+            tokenDropUrl = if (current.tab == MainTab.CLOUD) null else current.tokenDropUrl,
+            tokenDropNote = if (current.tab == MainTab.CLOUD) null else current.tokenDropNote,
         )
 
         if (tab == MainTab.CLOUD && current.cloudAccount?.signedIn == true && current.cloudPreview == null) {
@@ -194,6 +216,9 @@ internal class SyncUiController(
                     cloudStartingAuth = false,
                     cloudError = null,
                 )
+            }
+            current.tab == MainTab.CLOUD && current.showPatInput -> {
+                showPatSetup(false)
             }
             current.tab == MainTab.WIFI && current.wifiStep != WifiStep.HOME -> wifiHome()
             current.tab != MainTab.CLOUD -> selectTab(MainTab.CLOUD)
@@ -493,9 +518,13 @@ internal class SyncUiController(
     fun startCloudSignIn() {
         if (state.value.cloudStartingAuth) return
         val gen = ++authGeneration
+        stopTokenDropServer()
         state.value = state.value.copy(
             cloudStartingAuth = true,
             deviceFlow = null,
+            showPatInput = false,
+            tokenDropUrl = null,
+            tokenDropNote = null,
             cloudError = null,
         )
         Thread {
@@ -522,6 +551,7 @@ internal class SyncUiController(
                             showPatInput = if (openPat) true else state.value.showPatInput,
                             cloudError = msg,
                         )
+                        if (openPat) startTokenDropServer()
                     },
                 )
             }
@@ -591,7 +621,87 @@ internal class SyncUiController(
     }
 
     fun showPatSetup(show: Boolean = true) {
-        state.value = state.value.copy(showPatInput = show, cloudError = null)
+        if (show) {
+            authGeneration++
+            state.value = state.value.copy(
+                showPatInput = true,
+                deviceFlow = null,
+                cloudStartingAuth = false,
+                tokenDropNote = null,
+                cloudError = null,
+            )
+            startTokenDropServer()
+        } else {
+            stopTokenDropServer()
+            state.value = state.value.copy(
+                showPatInput = false,
+                tokenDropUrl = null,
+                tokenDropNote = null,
+                cloudError = null,
+            )
+        }
+    }
+
+    fun refreshTokenDropQr() {
+        if (!state.value.showPatInput) return
+        startTokenDropServer()
+    }
+
+    private fun startTokenDropServer() {
+        val gen = ++tokenDropGeneration
+        tokenDropServer?.stop()
+        tokenDropServer = null
+        state.value = state.value.copy(tokenDropUrl = null, tokenDropNote = null)
+
+        val devName = runCatching { GitHubSync.deviceName(activity) }.getOrDefault(SyncSession.deviceName)
+        Thread({
+            val server = LocalTokenDropServer(
+                deviceName = devName,
+                githubTokenUrl = GitHubSync.patNewUrl(devName),
+                onValidateToken = { token -> GitHubSync.verifyAndSaveToken(activity, token) },
+                onAccepted = { auth ->
+                    handler.post {
+                        if (closed || gen != tokenDropGeneration) return@post
+                        tokenDropServer = null
+                        state.value = state.value.copy(
+                            cloudStartingAuth = false,
+                            showPatInput = false,
+                            patInput = "",
+                            tokenDropUrl = null,
+                            tokenDropNote = null,
+                            cloudAccount = GitHubSync.accountState(activity),
+                            cloudError = null,
+                        )
+                        Toast.makeText(activity, "Connected as @${auth.username}", Toast.LENGTH_SHORT).show()
+                        loadCloudPreview(clearFirst = true)
+                    }
+                },
+                onRejected = { reason ->
+                    handler.post {
+                        if (closed || gen != tokenDropGeneration) return@post
+                        state.value = state.value.copy(tokenDropNote = "Phone error: $reason")
+                    }
+                },
+            )
+            val url = server.start()
+            handler.post {
+                if (closed || gen != tokenDropGeneration) {
+                    server.stop()
+                    return@post
+                }
+                tokenDropServer = if (url != null) server else null
+                state.value = state.value.copy(
+                    tokenDropUrl = url,
+                    tokenDropNote = if (url == null) "No local Wi-Fi IP found — QR opens GitHub directly" else null,
+                )
+            }
+        }, "TokenDropStart").apply { isDaemon = true }.start()
+    }
+
+    private fun stopTokenDropServer() {
+        tokenDropGeneration++
+        tokenDropServer?.stop()
+        tokenDropServer = null
     }
 
     fun setPatInput(value: String) {
@@ -608,10 +718,13 @@ internal class SyncUiController(
                 if (closed) return@post
                 when (res) {
                     is GitHubSync.AuthPollResult.Authorized -> {
+                        stopTokenDropServer()
                         state.value = state.value.copy(
                             cloudStartingAuth = false,
                             showPatInput = false,
                             patInput = "",
+                            tokenDropUrl = null,
+                            tokenDropNote = null,
                             cloudAccount = GitHubSync.accountState(activity),
                             cloudError = null,
                         )
@@ -726,6 +839,65 @@ internal class SyncUiController(
                 if (result.ok) loadCloudPreview(clearFirst = false)
             }
         }.apply { isDaemon = true }.start()
+    }
+
+    fun toggleDeviceRename() {
+        val next = !state.value.showDeviceRename
+        state.value = state.value.copy(
+            showDeviceRename = next,
+            deviceLabelInput = if (next) GitHubSync.customDeviceName(activity) else state.value.deviceLabelInput,
+        )
+    }
+
+    fun setDeviceLabelInput(value: String) {
+        state.value = state.value.copy(deviceLabelInput = value.take(28))
+    }
+
+    fun saveDeviceLabel() {
+        val raw = state.value.deviceLabelInput
+        GitHubSync.setCustomDeviceName(activity, raw)
+        val saved = GitHubSync.customDeviceName(activity)
+        state.value = state.value.copy(
+            deviceLabelInput = saved,
+            showDeviceRename = false,
+        )
+        refreshLocalSummary()
+        if (state.value.cloudAccount?.signedIn == true && !state.value.cloudSyncing) {
+            startCloudSync(GitHubSync.SyncDirection.BOTH)
+        } else {
+            Toast.makeText(
+                activity,
+                if (saved.isBlank()) "Using default (${SyncSession.modelName})" else "Device named \"$saved\"",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    fun switchProfile(targetIndex: Int) {
+        if (state.value.anySyncing) return
+        val currentIdx = state.value.localSummary?.accountIndex ?: DataStoreHelper.selectedKeyIndex
+        if (currentIdx == targetIndex) return
+        if (GitHubSync.switchProfile(activity, targetIndex)) {
+            refreshLocalSummary()
+            if (state.value.cloudAccount?.signedIn == true) {
+                state.value = state.value.copy(cloudPreview = null, cloudResult = null, cloudError = null)
+                loadCloudPreview(clearFirst = true)
+            }
+            if (state.value.wifiStep == WifiStep.CONNECTED) {
+                loadWifiPreview(clearFirst = true)
+            }
+        }
+    }
+
+    fun syncAllProfiles() {
+        runCloudOperation("Syncing all profiles...") { scope, onProgress ->
+            GitHubSync.syncAllProfiles(
+                context = activity,
+                activity = activity,
+                scope = scope,
+                onProgress = onProgress,
+            )
+        }
     }
 
     fun clearCloudError() {

@@ -5,10 +5,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -30,42 +32,62 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-internal fun WifiTabContent(state: UiState, controller: SyncUiController) {
+internal fun WifiTabContent(
+    state: UiState,
+    controller: SyncUiController,
+    isWide: Boolean = false,
+) {
     when (state.wifiStep) {
-        WifiStep.HOME -> WifiHomeContent(state, controller)
+        WifiStep.HOME -> WifiHomeContent(state, controller, isWide)
         WifiStep.HOSTING -> WifiHostContent(state, controller)
         WifiStep.JOINING -> WifiJoinContent(state, controller)
-        WifiStep.CONNECTED -> WifiConnectedContent(state, controller)
+        WifiStep.CONNECTED -> WifiConnectedContent(state, controller, isWide)
     }
 }
 
 @Composable
-private fun WifiHomeContent(state: UiState, controller: SyncUiController) {
-    val profileNum = (state.localSummary?.accountIndex ?: 0) + 1
-    Box(Modifier.fillMaxWidth()) {
-        Box(Modifier.align(Alignment.CenterStart)) {
-            StatusPill("SAME WI-FI", ACCENT, PILL)
-        }
-        Box(Modifier.align(Alignment.CenterEnd)) {
-            StatusPill("Profile $profileNum", MUTED, PILL)
-        }
-    }
+private fun WifiHomeContent(
+    state: UiState,
+    controller: SyncUiController,
+    isWide: Boolean,
+) {
+    IdentitySummaryCard(state, controller, showSyncAll = false)
     Spacer(Modifier.height(12.dp))
 
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    ActionCard(
-        title = "Host this device",
-        subtitle = "Show a 4-digit code",
-        modifier = Modifier.focusRequester(firstFocus),
-    ) { controller.hostWifi() }
+    if (isWide) {
+        Row(Modifier.fillMaxWidth()) {
+            ActionCard(
+                title = "Host this device",
+                subtitle = "Show 4-digit pairing code",
+                badge = "HOST",
+                modifier = Modifier.fillMaxWidth(0.49f).focusRequester(firstFocus),
+            ) { controller.hostWifi() }
+            Spacer(Modifier.width(12.dp))
+            ActionCard(
+                title = "Join another device",
+                subtitle = "Pick nearby host or enter code",
+                badge = "JOIN",
+                modifier = Modifier.fillMaxWidth(1f),
+            ) { controller.enterWifiCode() }
+        }
+    } else {
+        ActionCard(
+            title = "Host this device",
+            subtitle = "Show 4-digit pairing code",
+            badge = "HOST",
+            modifier = Modifier.focusRequester(firstFocus),
+        ) { controller.hostWifi() }
 
-    Spacer(Modifier.height(10.dp))
-    ActionCard(
-        title = "Join another device",
-        subtitle = "Pick nearby host or enter code",
-    ) { controller.enterWifiCode() }
+        Spacer(Modifier.height(10.dp))
+        ActionCard(
+            title = "Join another device",
+            subtitle = "Pick nearby host or enter code",
+            badge = "JOIN",
+        ) { controller.enterWifiCode() }
+    }
 
     state.error?.let { err ->
         Spacer(Modifier.height(12.dp))
@@ -79,12 +101,14 @@ private fun WifiHomeContent(state: UiState, controller: SyncUiController) {
 @Composable
 private fun WifiHostContent(state: UiState, controller: SyncUiController) {
     if (state.connected) {
-        StatusPill("PAIRED", OK, OK_BG)
-        Spacer(Modifier.height(8.dp))
-        Label("Connected to ${state.peerName ?: "device"}", 19.sp, TEXT, FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        Label("Tap Sync Now on the other device.", 13.sp, MUTED)
-        Spacer(Modifier.height(14.dp))
+        SurfaceCard {
+            StatusPill("PAIRED", OK, OK_BG)
+            Spacer(Modifier.height(8.dp))
+            Label("Connected to ${state.peerName ?: "device"}", 19.sp, TEXT, FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Label("Tap Sync Now on the other device.", 13.sp, MUTED)
+        }
+        Spacer(Modifier.height(12.dp))
 
         if (state.syncing) {
             ProgressBarCard(state.progress, state.progressText.ifBlank { "Syncing..." })
@@ -109,10 +133,10 @@ private fun WifiHostContent(state: UiState, controller: SyncUiController) {
         return
     }
 
-    Label("Enter this code on the other device", 13.sp, MUTED)
-    Spacer(Modifier.height(10.dp))
     SurfaceCard(borderColor = if (state.codeExpired) WARN else BORDER) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Label("Enter this code on the other device", 13.sp, MUTED)
+            Spacer(Modifier.height(8.dp))
             BasicText(
                 text = state.hostCode ?: "----",
                 style = TextStyle(
@@ -140,13 +164,6 @@ private fun WifiHostContent(state: UiState, controller: SyncUiController) {
     }
 
     Spacer(Modifier.height(12.dp))
-    Label(
-        if (state.codeExpired) "Code expired. Generate a new one." else "Waiting for connection...",
-        13.sp,
-        if (state.codeExpired) WARN else MUTED,
-    )
-    Spacer(Modifier.height(14.dp))
-
     BigButton("New code", primary = state.codeExpired) { controller.hostWifi() }
     Spacer(Modifier.height(8.dp))
     BigButton("Stop hosting", primary = false) { controller.wifiHome() }
@@ -199,7 +216,7 @@ private fun WifiJoinContent(state: UiState, controller: SyncUiController) {
     }
 
     Spacer(Modifier.height(12.dp))
-    Label("Pairing code", 16.sp, TEXT, FontWeight.SemiBold)
+    Label("Pairing code", 15.sp, TEXT, FontWeight.SemiBold)
     Spacer(Modifier.height(6.dp))
 
     CodeField(
@@ -247,77 +264,98 @@ private fun WifiJoinContent(state: UiState, controller: SyncUiController) {
 }
 
 @Composable
-private fun WifiConnectedContent(state: UiState, controller: SyncUiController) {
+private fun WifiConnectedContent(
+    state: UiState,
+    controller: SyncUiController,
+    isWide: Boolean,
+) {
     var optionsOpen by remember { mutableStateOf(false) }
     val syncFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { syncFocus.requestFocus() } }
 
     val peerName = state.peerName ?: "Other device"
-    StatusPill("PAIRED · ${peerName.uppercase()}", OK, OK_BG)
-    Spacer(Modifier.height(12.dp))
-
-    StatusVerdictCard(
-        preview = state.preview,
-        loading = state.previewLoading,
-        remoteLabel = peerName,
-        emptyTitle = "Ready to sync with $peerName",
-        emptyDetail = "Tap Sync Now to start.",
-        onRefresh = {
-            if (!state.syncing && !state.previewLoading) {
-                controller.loadWifiPreview(clearFirst = true)
-            }
-        },
-        refreshEnabled = !state.syncing && !state.previewLoading,
-    )
-
-    Spacer(Modifier.height(12.dp))
-    if (state.syncing) {
-        ProgressBarCard(state.progress, state.progressText.ifBlank { "Syncing..." })
-        Spacer(Modifier.height(12.dp))
-    }
-
-    state.result?.let {
-        ResultCard(it)
-        Spacer(Modifier.height(12.dp))
-    }
-
-    state.error?.let { err ->
-        ErrorHandlerBanner(
-            error = err,
-            primaryActionLabel = "Retry",
-            onPrimaryAction = controller::startWifiSync,
-            onDismiss = controller::clearWifiError,
-        )
-        Spacer(Modifier.height(12.dp))
-    }
-
     val blocked = state.preview?.accountsMatch == false
-    BigButton(
-        text = if (state.result?.ok == true) "Sync again" else "Sync Now",
-        enabled = !state.syncing && !state.previewLoading && state.scope.any && !blocked,
-        modifier = Modifier.focusRequester(syncFocus),
-    ) { controller.startWifiSync() }
 
-    Spacer(Modifier.height(10.dp))
-    ExpandableOptionsCard(
-        title = "What to sync",
-        summary = scopeSummary(state.scope),
-        expanded = optionsOpen,
-        enabled = !state.syncing,
-        onToggleExpand = { optionsOpen = !optionsOpen },
-    ) {
-        ScopeToggles(
-            scope = state.scope,
-            enabled = !state.syncing,
-            onPlugins = controller::setPlugins,
-            onHistory = controller::setHistory,
-            onBookmarks = controller::setBookmarks,
+    val heroPane: @Composable () -> Unit = {
+        StatusVerdictHero(
+            preview = state.preview,
+            loading = state.previewLoading,
+            remoteLabel = peerName,
+            emptyTitle = "Ready to sync with $peerName",
+            emptyDetail = "Tap Sync Now to start.",
+            repoHeader = "Paired via Local Wi-Fi",
+            lastSyncLabel = peerName,
+            lastSyncColor = OK,
+            onRefresh = {
+                if (!state.syncing && !state.previewLoading) {
+                    controller.loadWifiPreview(clearFirst = true)
+                }
+            },
+            refreshEnabled = !state.syncing && !state.previewLoading,
         )
+
+        Spacer(Modifier.height(12.dp))
+        if (state.syncing) {
+            ProgressBarCard(state.progress, state.progressText.ifBlank { "Syncing..." })
+            Spacer(Modifier.height(12.dp))
+        }
+
+        state.result?.let {
+            ResultCard(it)
+            Spacer(Modifier.height(12.dp))
+        }
+
+        state.error?.let { err ->
+            ErrorHandlerBanner(
+                error = err,
+                primaryActionLabel = "Retry",
+                onPrimaryAction = controller::startWifiSync,
+                onDismiss = controller::clearWifiError,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+
+        BigButton(
+            text = if (state.result?.ok == true) "Sync again" else "Sync Now",
+            enabled = !state.syncing && !state.previewLoading && state.scope.any && !blocked,
+            modifier = Modifier.focusRequester(syncFocus),
+        ) { controller.startWifiSync() }
     }
 
-    Spacer(Modifier.height(8.dp))
-    BigButton("Disconnect", primary = false, enabled = !state.syncing) {
-        controller.wifiHome()
+    val optionsPane: @Composable () -> Unit = {
+        ExpandableOptionsCard(
+            title = "What to sync",
+            summary = scopeSummary(state.scope),
+            expanded = optionsOpen,
+            enabled = !state.syncing,
+            onToggleExpand = { optionsOpen = !optionsOpen },
+        ) {
+            ScopeToggles(
+                scope = state.scope,
+                enabled = !state.syncing,
+                onPlugins = controller::setPlugins,
+                onHistory = controller::setHistory,
+                onBookmarks = controller::setBookmarks,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        BigButton("Disconnect", primary = false, enabled = !state.syncing) {
+            controller.wifiHome()
+        }
+    }
+
+    IdentitySummaryCard(state, controller, showSyncAll = false)
+    Spacer(Modifier.height(12.dp))
+    if (isWide) {
+        Row(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth(0.54f)) { heroPane() }
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.fillMaxWidth(1f)) { optionsPane() }
+        }
+    } else {
+        heroPane()
+        Spacer(Modifier.height(12.dp))
+        optionsPane()
     }
 }
 
@@ -357,17 +395,21 @@ private fun DiscoveredHostCard(
             Box(Modifier.align(Alignment.CenterEnd)) {
                 when {
                     selected -> StatusPill("SELECTED", ON_ACCENT, ACCENT)
-                    host.accountIndex >= 0 -> StatusPill(
-                        "Profile ${host.accountIndex + 1}",
-                        if (profileMismatch) DANGER_TEXT else MUTED,
-                        if (profileMismatch) DANGER_BG else PILL,
-                    )
+                    host.accountIndex >= 0 -> {
+                        val name = host.account.takeIf { it.isNotBlank() }?.let { shorten(it, 10) }
+                            ?: "Profile ${host.accountIndex + 1}"
+                        StatusPill(
+                            name,
+                            if (profileMismatch) DANGER_TEXT else MUTED,
+                            if (profileMismatch) DANGER_BG else PILL,
+                        )
+                    }
                 }
             }
         }
         Spacer(Modifier.height(2.dp))
         Label(
-            if (profileMismatch) "${host.address} · wrong profile" else host.address,
+            if (profileMismatch) "${host.address} · different profile" else host.address,
             12.sp,
             if (profileMismatch) DANGER_TEXT else MUTED,
         )

@@ -107,6 +107,7 @@ object AutoSync {
         val appCtx = context.applicationContext
         appContext = appCtx
         started = true
+        runCatching { GitHubSync.deviceName(appCtx) }
         lastProfileIndex = activeProfileIndex()
 
         val app = appCtx as? Application

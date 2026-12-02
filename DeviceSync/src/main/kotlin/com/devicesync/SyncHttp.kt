@@ -14,6 +14,7 @@ data class HttpResult(
     val error: String?,
     val etag: String? = null,
     val retryAfterMs: Long = 0L,
+    val oauthScopes: String? = null,
 ) {
     val ok: Boolean get() = code in 200..299 && error == null
 
@@ -93,6 +94,7 @@ object SyncHttp {
             val code = connection.responseCode
             val etag = connection.getHeaderField("ETag")?.trim()
             val retryAfterMs = parseRetryDelayMs(connection, code)
+            val oauthScopes = connection.getHeaderField("X-OAuth-Scopes")?.trim()
             val stream: InputStream? =
                 if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() }
@@ -114,6 +116,7 @@ object SyncHttp {
                 error = detail,
                 etag = etag,
                 retryAfterMs = retryAfterMs,
+                oauthScopes = oauthScopes,
             )
         } catch (t: Throwable) {
             HttpResult(code = 0, body = null, error = describe(t, timeoutMs))

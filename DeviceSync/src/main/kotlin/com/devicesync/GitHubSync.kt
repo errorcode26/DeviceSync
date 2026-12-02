@@ -2,8 +2,11 @@ package com.devicesync
 
 import android.app.Activity
 import android.content.Context
+import android.provider.Settings
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import java.net.NetworkInterface
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -18,16 +21,39 @@ object GitHubSync {
     const val REPO_NAME = "cloudstream-devicesync-data"
     const val VERIFICATION_URL = "https://github.com/login/device"
     const val PAT_NEW_URL = "https://github.com/settings/tokens/new?description=CloudStream%20DeviceSync&scopes=repo"
+    const val PAT_MANAGE_URL = "https://github.com/settings/tokens"
 
     val hasDeviceFlowClient: Boolean get() = CLIENT_ID.isNotBlank()
 
+    /**
+     * Builds a token-creation URL with a unique description (`CloudStream DeviceSync - <Device> (<tag>)`)
+     * so creating a token on a second device never hits GitHub's "Description has already been taken" error.
+     */
+    fun patNewUrl(
+        deviceName: String = "",
+        tag: String = LocalTokenDropServer.generateSecret(4),
+    ): String {
+        val cleanedDev = deviceName.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(24)
+        val cleanedTag = tag.trim().take(8).ifBlank { LocalTokenDropServer.generateSecret(4) }
+        val desc = if (cleanedDev.isNotBlank()) {
+            "CloudStream DeviceSync - $cleanedDev ($cleanedTag)"
+        } else {
+            "CloudStream DeviceSync ($cleanedTag)"
+        }
+        val encoded = URLEncoder.encode(desc, "UTF-8").replace("+", "%20")
+        return "https://github.com/settings/tokens/new?description=$encoded&scopes=repo"
+    }
+
     private const val PREFS = "devicesync_github"
+    private const val PREFS_IDENTITY = "devicesync_identity"
     private const val KEY_TOKEN = "token"
     private const val KEY_USER = "username"
     private const val KEY_REPO = "repo_full_name"
     private const val KEY_AUTO_SYNC = "auto_sync"
     private const val KEY_AUTO_SYNC_PLUGINS = "auto_sync_plugins"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
+    private const val KEY_LEGACY_DEVICE_ID = "legacy_device_id"
     private const val KEY_RATE_LIMIT_UNTIL = "rate_limit_until_ms"
 
     private class ConflictException(msg: String) : IllegalStateException(msg)
@@ -115,14 +141,86 @@ object GitHubSync {
     fun isAutoSyncPluginsEnabled(context: Context): Boolean =
         isAutoSyncEnabled(context) && prefs(context).getBoolean(KEY_AUTO_SYNC_PLUGINS, true)
 
+    /**
+     * Permanent per-device hardware hash (`h-...`) stored outside signed-out prefs so Sign-Out,
+     * cache clears, and app reinstalls deduplicate cleanly without leaving ghost entries.
+     */
     fun deviceId(context: Context): String {
-        val store = prefs(context)
-        val existing = store.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
-        if (existing != null) return existing
-        val created = UUID.randomUUID().toString().replace("-", "").take(8)
-        store.edit().putString(KEY_DEVICE_ID, created).apply()
-        return created
+        val idStore = identityPrefs(context)
+        val existing = idStore.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+        if (existing != null && existing.startsWith(DeviceRecord.HW_ID_PREFIX)) return existing
+
+        val legacyStore = prefs(context)
+        val oldId = existing ?: legacyStore.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+
+        val hardwareSeed = hardwareFingerprint(context)
+        val resolved = if (hardwareSeed != null) {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("devicesync-hw-v2:$hardwareSeed".toByteArray(Charsets.UTF_8))
+            DeviceRecord.HW_ID_PREFIX + digest.take(5).joinToString("") { "%02x".format(it) }
+        } else {
+            DeviceRecord.HW_ID_PREFIX + (
+                oldId?.removePrefix(DeviceRecord.HW_ID_PREFIX)
+                    ?: UUID.randomUUID().toString().replace("-", "")
+                ).take(10)
+        }
+
+        val edit = idStore.edit().putString(KEY_DEVICE_ID, resolved)
+        if (oldId != null && oldId != resolved) {
+            edit.putString(KEY_LEGACY_DEVICE_ID, oldId)
+        }
+        edit.apply()
+        if (legacyStore.contains(KEY_DEVICE_ID)) {
+            legacyStore.edit().remove(KEY_DEVICE_ID).apply()
+        }
+        return resolved
     }
+
+    private fun hardwareFingerprint(context: Context): String? {
+        val androidId = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull()?.trim()?.takeIf {
+            it.isNotBlank() && !it.equals("9774d56d682e549c", ignoreCase = true)
+        }
+        if (androidId != null) return "aid:$androidId"
+
+        val mac = runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList()
+                .orEmpty()
+                .filter { !it.isLoopback }
+                .mapNotNull { iface ->
+                    val bytes = runCatching { iface.hardwareAddress }.getOrNull() ?: return@mapNotNull null
+                    val hex = bytes.joinToString(":") { "%02x".format(it) }
+                    hex.takeIf { hex.isNotBlank() && hex != "02:00:00:00:00:00" && hex != "00:00:00:00:00:00" }
+                }
+                .minOrNull()
+        }.getOrNull()
+        return mac?.let { "mac:$it" }
+    }
+
+    fun customDeviceName(context: Context): String =
+        identityPrefs(context).getString(KEY_CUSTOM_DEVICE_NAME, null)?.trim().orEmpty()
+
+    fun setCustomDeviceName(context: Context, name: String) {
+        val cleaned = name.trim().take(28)
+        val edit = identityPrefs(context).edit()
+        if (cleaned.isBlank()) edit.remove(KEY_CUSTOM_DEVICE_NAME)
+        else edit.putString(KEY_CUSTOM_DEVICE_NAME, cleaned)
+        edit.apply()
+        SyncSession.customDeviceName = cleaned.ifBlank { null }
+    }
+
+    fun deviceName(context: Context): String {
+        val custom = customDeviceName(context)
+        SyncSession.customDeviceName = custom.ifBlank { null }
+        return custom.ifBlank { SyncSession.modelName }
+    }
+
+    private fun legacyDeviceIds(context: Context): Set<String> =
+        identityPrefs(context).getString(KEY_LEGACY_DEVICE_ID, null)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { setOf(it) }
+            ?: emptySet()
 
     fun currentUsername(context: Context): String? =
         prefs(context).getString(KEY_USER, null)?.takeIf { it.isNotBlank() }
@@ -153,6 +251,123 @@ object GitHubSync {
                 hasError = !store.getString("last_sync_error_$idx", null).isNullOrBlank(),
             )
         }
+    }
+
+    /** Switches the active CloudStream profile safely without popping external toasts. */
+    fun switchProfile(context: Context, targetIndex: Int): Boolean {
+        val accounts = runCatching { DataStoreHelper.getAccounts(context) }.getOrElse { emptyList() }
+        val target = accounts.firstOrNull { it.keyIndex == targetIndex } ?: return false
+        return runCatching {
+            AutoSync.suppressChanges {
+                DataStoreHelper.setAccount(target, false)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Explicitly syncs all local CloudStream profiles in one foreground pass while holding
+     * [syncLock], restoring the originally active profile index afterward cleanly.
+     */
+    fun syncAllProfiles(
+        context: Context,
+        activity: Activity?,
+        scope: SyncScope,
+        onProgress: (String, Float) -> Unit = { _, _ -> },
+    ): SyncResult = synchronized(syncLock) {
+        val started = System.currentTimeMillis()
+        val profiles = localProfiles(context)
+        if (profiles.size <= 1) {
+            return syncNow(
+                context = context,
+                activity = activity,
+                scope = scope,
+                isBackground = false,
+                direction = SyncDirection.BOTH,
+                onProgress = onProgress,
+            )
+        }
+
+        val originalIdx = runCatching { DataStoreHelper.selectedKeyIndex }.getOrDefault(0)
+        var totalHistAdd = 0
+        var totalHistUpd = 0
+        var totalHistDel = 0
+        var totalBmkAdd = 0
+        var totalBmkUpd = 0
+        var totalBmkDel = 0
+        var totalPlug = 0
+        var totalRepo = 0
+        var totalWatchAdd = 0
+        var totalWatchDel = 0
+        var totalProg = 0
+        val errors = mutableListOf<String>()
+
+        AutoSync.suppressChanges {
+            try {
+                profiles.forEachIndexed { i, prof ->
+                    onProgress("Syncing ${prof.name} (${i + 1}/${profiles.size})...", i.toFloat() / profiles.size.coerceAtLeast(1))
+                    DataStoreHelper.selectedKeyIndex = prof.accountIndex
+                    val res = syncNow(
+                        context = context,
+                        activity = activity,
+                        scope = scope,
+                        isBackground = false,
+                        direction = SyncDirection.BOTH,
+                        suppressUiRefresh = true,
+                        onProgress = { msg, sub ->
+                            val frac = (i + sub) / profiles.size.coerceAtLeast(1)
+                            onProgress("${prof.name}: $msg", frac)
+                        },
+                    )
+                    totalHistAdd += res.historyAdded
+                    totalHistUpd += res.historyUpdated
+                    totalHistDel += res.historyDeleted
+                    totalBmkAdd += res.bookmarksAdded
+                    totalBmkUpd += res.bookmarksUpdated
+                    totalBmkDel += res.bookmarksDeleted
+                    totalPlug += res.pluginsInstalled
+                    totalRepo += res.reposAdded
+                    totalWatchAdd += res.watchedAdded
+                    totalWatchDel += res.watchedDeleted
+                    totalProg += res.progressUpdated
+                    if (!res.ok && !res.message.isNullOrBlank()) {
+                        errors += "${prof.name}: ${res.message}"
+                    }
+                    res.errors.forEach { errors += "${prof.name}: $it" }
+                }
+            } finally {
+                DataStoreHelper.selectedKeyIndex = originalIdx
+            }
+        }
+
+        val totalChanges = totalHistAdd + totalHistUpd + totalHistDel +
+            totalBmkAdd + totalBmkUpd + totalBmkDel +
+            totalPlug + totalRepo + totalWatchAdd + totalWatchDel + totalProg
+        if (totalChanges > 0) {
+            AutoSync.suppressChanges {
+                activity?.runOnUiThread { SyncData.refreshApp() }
+                    ?: runCatching { SyncData.refreshApp() }
+            }
+        }
+
+        val okCount = profiles.size - errors.size.coerceAtMost(profiles.size)
+        return SyncResult(
+            ok = errors.isEmpty() || okCount > 0,
+            message = "Synced ${profiles.size} profiles (${profiles.joinToString(", ") { it.name }}).",
+            durationMs = System.currentTimeMillis() - started,
+            historyAdded = totalHistAdd,
+            historyUpdated = totalHistUpd,
+            historyDeleted = totalHistDel,
+            bookmarksAdded = totalBmkAdd,
+            bookmarksUpdated = totalBmkUpd,
+            bookmarksDeleted = totalBmkDel,
+            pluginsInstalled = totalPlug,
+            reposAdded = totalRepo,
+            errors = errors,
+            watchedAdded = totalWatchAdd,
+            watchedDeleted = totalWatchDel,
+            progressUpdated = totalProg,
+        )
     }
 
     fun signOut(context: Context) {
@@ -308,6 +523,14 @@ object GitHubSync {
         val login = GitHubJson.str(userJson, "login")
             ?.takeIf { it.isNotBlank() }
             ?: return AuthPollResult.Failed("Could not read GitHub username.")
+
+        val scopesHeader = userRes.oauthScopes
+        if (scopesHeader != null) {
+            val scopes = scopesHeader.split(',').map { it.trim() }
+            if ("repo" !in scopes) {
+                return AuthPollResult.Failed("Token is missing the 'repo' scope. Create a token with 'repo' checked.")
+            }
+        }
 
         val store = prefs(context)
         val prevUser = store.getString(KEY_USER, null)
@@ -561,7 +784,7 @@ object GitHubSync {
         if (remote.corrupted && remote.payload == null) {
             return Result.failure(IllegalStateException("Cloud backup is corrupted. Tap Auto-fix & Sync to repair."))
         }
-        val local = SyncData.manifest(SyncSession.deviceName)
+        val local = SyncData.manifest(deviceName(context))
         return Result.success(remote.payload?.let { SyncPreview.from(local, it) })
     }
 
@@ -595,6 +818,7 @@ object GitHubSync {
         isBackground: Boolean,
         direction: SyncDirection = SyncDirection.BOTH,
         repairMode: Boolean = false,
+        suppressUiRefresh: Boolean = false,
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): SyncResult = synchronized(syncLock) {
         val started = System.currentTimeMillis()
@@ -620,6 +844,8 @@ object GitHubSync {
         val token = prefs.getString(KEY_TOKEN, null) ?: return fail("Not signed in to GitHub.")
         val user = prefs.getString(KEY_USER, null) ?: return fail("Missing GitHub username.")
         val devId = deviceId(context)
+        val currentDevName = deviceName(context)
+        val legacyIds = legacyDeviceIds(context)
         val accountIdx = DataStoreHelper.selectedKeyIndex
         val ledger = SyncLedger(context)
 
@@ -655,9 +881,15 @@ object GitHubSync {
             }
 
             val lastQuickSig = prefs.getString("last_quick_sig_$accountIdx", null)
-            val devRegistered = remote.payload?.knownDevices?.any {
-                it.deviceId == devId && it.accountIndex == accountIdx
-            } == true
+            val remoteDevices = remote.payload?.knownDevices.orEmpty()
+            val hasStaleLegacyGhosts = remoteDevices.any {
+                !it.deviceId.startsWith(DeviceRecord.HW_ID_PREFIX) &&
+                    (it.deviceName.equals(currentDevName, ignoreCase = true) ||
+                        it.deviceId in legacyIds)
+            }
+            val devRegistered = !hasStaleLegacyGhosts && remoteDevices.any {
+                it.deviceId == devId && it.accountIndex == accountIdx && it.deviceName == currentDevName
+            }
             val dbDamaged = remote.corrupted || (remote.payload?.warnings?.isNotEmpty() == true) || repairMode
             if (!dbDamaged &&
                 isBackground &&
@@ -676,7 +908,7 @@ object GitHubSync {
             }
 
             SyncEngine.prepareLocal(ledger)
-            val localBefore = SyncData.snapshot(SyncScope.ALL, SyncSession.deviceName, ledger)
+            val localBefore = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
             val localFingerprint = contentDigest(localBefore)
 
             val lastLocalDigest = prefs.getString("last_local_digest_$accountIdx", null)
@@ -774,24 +1006,29 @@ object GitHubSync {
                 ledger.commit(SyncData.historyIds(), SyncData.bookmarkIds())
             }
 
-            val mergedLocal = SyncData.snapshot(SyncScope.ALL, SyncSession.deviceName, ledger)
+            val mergedLocal = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
             val localAfterDigest = contentDigest(mergedLocal)
             val localDevice = DeviceRecord(
                 deviceId = devId,
-                deviceName = SyncSession.deviceName,
+                deviceName = currentDevName,
                 accountIndex = accountIdx,
                 accountName = SyncData.currentAccountName(),
                 lastSeenAt = System.currentTimeMillis(),
             )
             val outgoingPayload = buildOutgoingPayload(mergedLocal, remotePayload, scope)
-                .withMergedDevice(localDevice, remotePayload?.knownDevices.orEmpty())
+                .withMergedDevice(
+                    localDevice = localDevice,
+                    remoteDevices = remotePayload?.knownDevices.orEmpty(),
+                    excludeIds = legacyIds,
+                    resetLegacy = repairMode,
+                )
                 .reconciledCounts()
             val outgoingDigest = contentDigest(outgoingPayload)
             val remoteDigest = remotePayload?.let { contentDigest(it) }
 
             var pushed = false
             val needsPush = direction != SyncDirection.PULL_ONLY &&
-                (remotePayload == null || outgoingDigest != remoteDigest || dbDamaged)
+                (remotePayload == null || outgoingDigest != remoteDigest || dbDamaged || hasStaleLegacyGhosts)
             if (needsPush) {
                 onProgress(
                     if (direction == SyncDirection.PUSH_ONLY) "Pushing snapshot to GitHub..." else "Uploading clean snapshot...",
@@ -818,7 +1055,7 @@ object GitHubSync {
                     // Conflict or 404 retry: re-fetch fresh without ETag and re-merge safely.
                     remote = fetchProfileFile(context, token, repo, accountIdx, useEtag = false)
                         .getOrElse { return fail(it.message ?: "Retry failed") }
-                    val retryLocal = SyncData.snapshot(SyncScope.ALL, SyncSession.deviceName, ledger)
+                    val retryLocal = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
                     if (direction != SyncDirection.PUSH_ONLY) {
                         remote.payload?.let { latestRemote ->
                             val retryPlan = MergePlanner.plan(retryLocal, latestRemote.filtered(scope))
@@ -826,10 +1063,15 @@ object GitHubSync {
                             SyncEngine.commitMerge(ledger, retryPlan)
                         }
                     }
-                    val retrySnapshot = SyncData.snapshot(SyncScope.ALL, SyncSession.deviceName, ledger)
+                    val retrySnapshot = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
                     val retryDevice = localDevice.copy(lastSeenAt = System.currentTimeMillis())
                     val finalPayload = buildOutgoingPayload(retrySnapshot, remote.payload, scope)
-                        .withMergedDevice(retryDevice, remote.payload?.knownDevices.orEmpty())
+                        .withMergedDevice(
+                            localDevice = retryDevice,
+                            remoteDevices = remote.payload?.knownDevices.orEmpty(),
+                            excludeIds = legacyIds,
+                            resetLegacy = repairMode,
+                        )
                         .reconciledCounts()
                     pushResult = putProfileFile(
                         context,
@@ -842,6 +1084,9 @@ object GitHubSync {
                 }
                 pushResult.getOrElse { return fail(it.message ?: "Could not upload cloud snapshot.") }
                 pushed = true
+                if (legacyIds.isNotEmpty()) {
+                    identityPrefs(context).edit().remove(KEY_LEGACY_DEVICE_ID).apply()
+                }
             }
 
             prefs.edit()
@@ -860,7 +1105,7 @@ object GitHubSync {
                 bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
                 pluginsInstalled + reposAdded +
                 watchedAdded + watchedDeleted + progressUpdated
-            if (localChanges > 0) {
+            if (localChanges > 0 && !suppressUiRefresh) {
                 AutoSync.suppressChanges {
                     activity?.runOnUiThread { SyncData.refreshApp() }
                         ?: runCatching { SyncData.refreshApp() }
@@ -1043,4 +1288,7 @@ object GitHubSync {
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun identityPrefs(context: Context) =
+        context.getSharedPreferences(PREFS_IDENTITY, Context.MODE_PRIVATE)
 }

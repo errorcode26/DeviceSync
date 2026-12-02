@@ -1,5 +1,8 @@
 package com.devicesync
 
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+
 /**
  * Wire format helpers kept free of Android imports so they can be exercised by
  * plain JVM unit tests.
@@ -93,12 +96,48 @@ object SyncProtocol {
         return output.toString()
     }
 
+    /** Escapes HTML special characters for small embedded local status/helper pages. */
+    fun htmlEscape(value: String): String = value
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
+    fun readHttpLine(input: InputStream, maxBytes: Int = 8_192): String? {
+        val buffer = ByteArrayOutputStream(128)
+        while (true) {
+            val value = input.read()
+            if (value == -1) {
+                return if (buffer.size() == 0) null else buffer.toString("UTF-8")
+            }
+            if (value == '\n'.code) break
+            if (value != '\r'.code) {
+                if (buffer.size() >= maxBytes) break
+                buffer.write(value)
+            }
+        }
+        return buffer.toString("UTF-8")
+    }
+
+    fun readHttpBytes(input: InputStream, length: Int): ByteArray {
+        val buffer = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(buffer, offset, length - offset)
+            if (read <= 0) break
+            offset += read
+        }
+        return if (offset == length) buffer else buffer.copyOf(offset)
+    }
+
     private fun reason(code: Int): String = when (code) {
         200 -> "OK"
         400 -> "Bad Request"
         403 -> "Forbidden"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
+        410 -> "Gone"
         413 -> "Payload Too Large"
         429 -> "Too Many Requests"
         503 -> "Service Unavailable"

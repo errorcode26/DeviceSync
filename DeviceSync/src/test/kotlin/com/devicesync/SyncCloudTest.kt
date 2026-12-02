@@ -279,6 +279,21 @@ class SyncCloudTest {
     }
 
     @Test
+    fun `patNewUrl includes device label and unique tag without colliding`() {
+        val urlA = GitHubSync.patNewUrl("Living Room TV", "a1b2")
+        val urlB = GitHubSync.patNewUrl("Living Room TV", "c3d4")
+        val autoA = GitHubSync.patNewUrl("Phone")
+        val autoB = GitHubSync.patNewUrl("Phone")
+
+        assertTrue(urlA.startsWith("https://github.com/settings/tokens/new?description="))
+        assertTrue(urlA.contains("Living%20Room%20TV"))
+        assertTrue(urlA.contains("a1b2"))
+        assertTrue(urlA.endsWith("&scopes=repo"))
+        assertFalse(urlA == urlB)
+        assertFalse(autoA == autoB)
+    }
+
+    @Test
     fun `qr code encodes github device and token urls with valid structure and alignment`() {
         val deviceQr = QrCode.encode(GitHubSync.VERIFICATION_URL)
         val patQr = QrCode.encode(GitHubSync.PAT_NEW_URL)
@@ -517,5 +532,39 @@ class SyncCloudTest {
         val newerDelete = SyncPayload(historyTombstones = listOf(Tombstone(negShowId, 15_000L)))
         val deletePlan = MergePlanner.plan(decoded, newerDelete)
         assertEquals(listOf(negShowId), deletePlan.historyDeletes)
+    }
+
+    @Test
+    fun `hardware IDs deduplicate same-model legacy ghosts and format clean display rows`() {
+        val now = 1_000_000L
+        val pixelMain = DeviceRecord("h-3f8aa1129c", "Pixel 8", 0, "Main", now - 30_000L)
+        val pixelSpare = DeviceRecord("h-9c12bb34ee", "Pixel 8", 0, "Main", now - 120_000L)
+        val shield = DeviceRecord("h-77aa001122", "Shield TV", 0, "Main", now - 300_000L)
+        val ghost1 = DeviceRecord("old11111", "Pixel 8", 0, "Main", now - 60_000L)
+        val ghost2 = DeviceRecord("old22222", "Pixel 8", 0, "Main", now - 90_000L)
+        val ghostOtherOld = DeviceRecord("tvold111", "Fire TV", 0, "Main", now - 240_000L)
+        val ghostOtherDup = DeviceRecord("tvold222", "Fire TV", 0, "Main", now - 180_000L)
+
+        // All legacy non-`h-` rows matching active `h-` Pixel 8 disappear; Fire TV collapses to 1 newest row.
+        val rows = DeviceRecord.displayList(
+            listOf(ghost1, ghost2, pixelSpare, shield, pixelMain, ghostOtherOld, ghostOtherDup),
+            selfDeviceId = "h-3f8aa1129c",
+            now = now,
+        )
+        assertEquals(4, rows.size)
+        assertEquals(listOf("h-3f8aa1129c", "h-9c12bb34ee", "tvold222", "h-77aa001122"), rows.map { it.deviceId })
+        assertTrue(rows[0].isSelf && rows[0].tag == "3f8a")
+        assertTrue(!rows[1].isSelf && rows[1].tag == "9c12")
+        assertEquals(null, rows[2].tag) // Unique Fire TV gets no collision tag
+        assertEquals(null, rows[3].tag) // Unique Shield TV gets no collision tag
+
+        // Auto-fix resetLegacy=true prunes all non-hardware legacy rows cleanly.
+        val cleaned = SyncPayload().withMergedDevice(
+            localDevice = pixelMain,
+            remoteDevices = listOf(pixelSpare, ghost1, ghost2, ghostOtherDup),
+            resetLegacy = true,
+            now = now,
+        )
+        assertEquals(listOf("h-3f8aa1129c", "h-9c12bb34ee"), cleaned.knownDevices.map { it.deviceId })
     }
 }

@@ -57,13 +57,116 @@ data class EpisodeProgressRecord(
     val duration: Long,
 )
 
+data class DeviceDisplayItem(
+    val deviceId: String,
+    val label: String,
+    val tag: String?,
+    val timeText: String,
+    val isSelf: Boolean,
+)
+
 data class DeviceRecord(
     val deviceId: String,
     val deviceName: String,
     val accountIndex: Int,
     val accountName: String,
     val lastSeenAt: Long,
-)
+) {
+    companion object {
+        const val HW_ID_PREFIX = "h-"
+        private const val HW_TTL_MS = 90L * 24 * 60 * 60 * 1000
+        private const val LEGACY_TTL_MS = 7L * 24 * 60 * 60 * 1000
+
+        /**
+         * Canonical deduplication & ghost pruning:
+         * - Keeps permanent hardware IDs (`h-...`) unique per physical device.
+         * - Automatically removes legacy pre-v23 random IDs matching any active `h-` device name,
+         *   collapses remaining same-model legacy rows to the newest one, and drops >7d legacy ghosts.
+         */
+        fun normalizeDevices(
+            devices: List<DeviceRecord>,
+            selfDeviceId: String? = null,
+            excludeIds: Set<String> = emptySet(),
+            resetLegacy: Boolean = false,
+            now: Long = System.currentTimeMillis(),
+        ): List<DeviceRecord> {
+            val byId = devices
+                .filter { it.deviceId.isNotBlank() && it.deviceId !in excludeIds }
+                .groupBy { it.deviceId }
+                .mapValues { (_, rows) -> rows.maxByOrNull { it.lastSeenAt }!! }
+                .values
+
+            val hw = byId.filter {
+                it.deviceId.startsWith(HW_ID_PREFIX) && it.lastSeenAt >= now - HW_TTL_MS
+            }
+            val hwNames = hw.map { it.deviceName.trim().lowercase() }.toSet()
+
+            val legacy = if (resetLegacy) {
+                emptyList()
+            } else {
+                byId.filter {
+                    !it.deviceId.startsWith(HW_ID_PREFIX) &&
+                        it.lastSeenAt >= now - LEGACY_TTL_MS &&
+                        it.deviceName.trim().lowercase() !in hwNames
+                }
+                    .groupBy { it.deviceName.ifBlank { "Device" }.trim().lowercase() }
+                    .mapValues { (_, rows) -> rows.maxByOrNull { it.lastSeenAt }!! }
+                    .values
+            }
+
+            return (hw + legacy)
+                .sortedWith(
+                    compareByDescending<DeviceRecord> { it.deviceId == selfDeviceId }
+                        .thenByDescending { it.lastSeenAt }
+                )
+                .take(20)
+        }
+
+        /** Builds readable rows for the Repo card, adding a 4-char tag only on true same-model collisions. */
+        fun displayList(
+            devices: List<DeviceRecord>,
+            selfDeviceId: String?,
+            now: Long = System.currentTimeMillis(),
+        ): List<DeviceDisplayItem> {
+            val normalized = normalizeDevices(devices, selfDeviceId = selfDeviceId, now = now)
+            if (normalized.isEmpty()) return emptyList()
+
+            val nameCounts = normalized.groupingBy {
+                it.deviceName.ifBlank { "Device" }.trim().lowercase()
+            }.eachCount()
+
+            return normalized.map { dev ->
+                val rawName = dev.deviceName.ifBlank { "Device" }.trim()
+                val shortName = if (rawName.length <= 20) rawName else rawName.take(19) + "…"
+                val collides = (nameCounts[rawName.lowercase()] ?: 0) > 1
+                val shortTag = dev.deviceId.removePrefix(HW_ID_PREFIX).take(4).takeIf { collides && it.isNotBlank() }
+                DeviceDisplayItem(
+                    deviceId = dev.deviceId,
+                    label = shortName,
+                    tag = shortTag,
+                    timeText = SyncPreview.relative(dev.lastSeenAt, now),
+                    isSelf = dev.deviceId == selfDeviceId,
+                )
+            }
+        }
+
+        fun formatSummary(
+            devices: List<DeviceRecord>,
+            selfDeviceId: String?,
+            maxShown: Int = 3,
+            now: Long = System.currentTimeMillis(),
+        ): String {
+            val items = displayList(devices, selfDeviceId, now)
+            if (items.isEmpty()) return ""
+            val rendered = items.take(maxShown).joinToString(" · ") { item ->
+                val name = if (item.tag != null) "${item.label} · ${item.tag}" else item.label
+                if (item.isSelf) "$name (You · ${item.timeText})" else "$name (${item.timeText})"
+            }
+            val extra = if (items.size > maxShown) " +${items.size - maxShown}" else ""
+            return "Devices (${items.size}): $rendered$extra"
+        }
+    }
+}
 
 data class SyncScope(
     val plugins: Boolean,
@@ -324,27 +427,23 @@ data class SyncPayload(
     val watchedTombstones: List<Tombstone> = emptyList(),
     val knownDevices: List<DeviceRecord> = emptyList(),
 ) {
-    /** Merges known device heartbeats cleanly without unbounded list growth (90-day TTL, max 20 devices). */
+    /** Merges known device heartbeats cleanly and prunes legacy ghost duplicates. */
     fun withMergedDevice(
         localDevice: DeviceRecord,
         remoteDevices: List<DeviceRecord> = emptyList(),
+        excludeIds: Set<String> = emptySet(),
+        resetLegacy: Boolean = false,
         now: Long = System.currentTimeMillis(),
     ): SyncPayload {
-        val cutoff = now - 90L * 24 * 60 * 60 * 1000
-        val merged = (knownDevices + remoteDevices)
-            .filter { it.deviceId.isNotBlank() && it.lastSeenAt >= cutoff }
-            .associateBy { it.deviceId }
-            .toMutableMap()
-        val existing = merged[localDevice.deviceId]
-        merged[localDevice.deviceId] = if (existing == null || localDevice.lastSeenAt >= existing.lastSeenAt) {
-            localDevice
-        } else {
-            existing
-        }
+        val combined = knownDevices + remoteDevices + localDevice
         return copy(
-            knownDevices = merged.values
-                .sortedByDescending { it.lastSeenAt }
-                .take(20),
+            knownDevices = DeviceRecord.normalizeDevices(
+                devices = combined,
+                selfDeviceId = localDevice.deviceId,
+                excludeIds = excludeIds,
+                resetLegacy = resetLegacy,
+                now = now,
+            ),
         )
     }
 

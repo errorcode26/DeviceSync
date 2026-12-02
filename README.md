@@ -23,8 +23,9 @@
 
 ## Cloud Sync Architecture
 
-### Auth & Private Storage ([GitHubSync.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubSync.kt))
-- **OAuth Device Flow** (`https://github.com/login/device/code` -> `access_token`) using public `BuildConfig.GITHUB_CLIENT_ID` (no `client_secret`, no backend server) or **Personal Access Token** (`repo` scope).
+### Auth & Private Storage ([GitHubSync.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubSync.kt), [LocalTokenDrop.kt](DeviceSync/src/main/kotlin/com/devicesync/LocalTokenDrop.kt))
+- **OAuth Device Flow** (`https://github.com/login/device/code` -> `access_token`) using public `BuildConfig.GITHUB_CLIENT_ID` (no `client_secret`, no backend server) or **Personal Access Token** (`repo` scope validated via `X-OAuth-Scopes`).
+- **Phone-to-TV Wi-Fi Token Drop (`LocalTokenDropServer`):** When Personal Token is opened on Android TV, the TV hosts an ephemeral one-time LAN webpage (`http://<tv-ip>:<port>/<10-char-secret>`) behind a QR code so phone browsers can paste a saved token (or generate a uniquely named `patNewUrl` token and save it for reuse) with zero TV remote typing.
 - Auto-creates/verifies a **private** repo named `cloudstream-devicesync-data` on the user's own GitHub account (refuses public repos).
 - Stores one snapshot file per profile index: `profile_0.ds1`, `profile_1.ds1`, etc.
 
@@ -53,7 +54,7 @@
   - Newer timestamp wins for history (`updateTime`), bookmarks (`bookmarkedTime`), and watched episodes (`updatedAt`); episode positions keep highest progress fraction (`> 0.5%` delta).
   - Tombstones propagate deletions unless an item was re-watched/re-bookmarked at a newer timestamp (`record.time > tomb.time`).
   - Plugins only install/upgrade forward (`remote.version > local.version`). Unchecked scopes are preserved from `remotePayload` via `buildOutgoingPayload()`.
-- **Profiles:** Syncs **active profile only** (`DataStoreHelper.selectedKeyIndex`); switching profiles immediately flushes/syncs the newly active profile and isolates `SyncLedger` + `profile_N.ds1` per profile.
+- **Profiles:** Background auto-sync stays scoped to the **active profile** (`DataStoreHelper.selectedKeyIndex`); the UI displays the real CloudStream profile name (`IdentitySummaryCard`), profile-switcher chips (`DataStoreHelper.setAccount`), and a foreground **Sync All Profiles** action (`syncAllProfiles` inside `syncLock` + `AutoSync.suppressChanges`).
 - **Fault tolerance & Auto-fix:**
   - `304` with empty/corrupt local cache auto-clears cache and re-fetches fresh.
   - Corrupt `.ds1` files trigger `SyncWire.decodeLenient` + `backup_wire_<idx>` salvage + merge + clean rewrite (`reconciledCounts()`).
@@ -66,7 +67,7 @@
 
 - **Zero backend servers, analytics, or IP/region telemetry.**
 - Requests go strictly to `github.com` / `api.github.com` (`User-Agent: DeviceSync-CloudStream`) and CloudStream plugin repositories when installing plugins.
-- Stored device metadata is limited to `Build.MODEL` and a random 8-char `device_id`.
+- Stored device metadata is limited to `Build.MODEL` (or custom label in **Sync options**) and a permanent `h-` 10-hex SHA-256 hardware fingerprint (`ANDROID_ID` / MAC fallback) stored outside auth prefs (survives sign-out/reinstall and auto-prunes legacy duplicate ghosts).
 - LAN broadcasts use private interfaces (`isSiteLocalAddress`); `CloudNudge` hashes usernames (`12`-char SHA-256 prefix) and transmits no plaintext credentials or watch history.
 
 ---
@@ -74,7 +75,7 @@
 ## UI & Compatibility Notes ([SyncScreen.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncScreen.kt), [SyncComponents.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncComponents.kt))
 
 - **Compose ABI (`compileOnly` `1.7.6` -> CloudStream `1.11.x`):** Pure `foundation` / `BasicText` / fractional widths (avoids Material3 and `Modifier.weight` signature drift).
-- **Mobile + Android TV:** D-pad focus rings (`onFocusChanged`), docked bottom navigation (`Cloud`, `Wi-Fi`, `Guide`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding to keep status bar, cutouts, navigation bar, and keyboard clear.
+- **Mobile + Android TV:** Adaptive layout (`detectWideOrTv`) switches between Phone (`MobileHeaderBar` + `DockedBottomNav`) and TV / ≥700dp widescreens (`TvSideNavRail` + two-column D-pad grids), with `THIS DEVICE` inline rename + active `PROFILE` tiles, clean `ConnectedDevicesCard` rows, D-pad focus rings (`onFocusChanged`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding.
 
 ---
 
@@ -90,7 +91,7 @@ DEVICESYNC_GITHUB_CLIENT_ID=your_oauth_client_id
 
 ### Commands
 ```bash
-# Unit tests (57 JVM tests: SyncCloudTest, SyncMergeTest, SyncProtocolTest)
+# Unit tests (63 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
 ./gradlew :DeviceSync:testDebugUnitTest --no-daemon
 
 # Build plugin (.cs3) & generate plugins.json

@@ -1,6 +1,9 @@
 package com.devicesync
 
 import android.app.Activity
+import android.app.UiModeManager
+import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
@@ -12,7 +15,9 @@ import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,14 +26,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 
 /**
- * Full-screen Compose overlay with a docked bottom bar (Cloud, Wi-Fi, Guide)
- * designed for both mobile touch and Android TV D-pad navigation.
+ * Full-screen adaptive Compose UI:
+ * - Mobile phones: Top header + clean bottom navigation bar (`Cloud`, `Wi-Fi`, `Guide`).
+ * - Android TV / large widescreens: Left navigation rail + two-column D-pad-friendly stage.
  */
 class ComposeSyncScreen(private val activity: Activity) {
 
@@ -37,12 +44,14 @@ class ComposeSyncScreen(private val activity: Activity) {
     private var backCallback: OnBackPressedCallback? = null
     private var decorViewRef: View? = null
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private val wideLayout = mutableStateOf(false)
 
     fun show() {
         SyncStatusBanner.hide()
         val content = activity.findViewById<ViewGroup>(android.R.id.content)
             ?: throw IllegalStateException("No content view to attach to")
         val decor = activity.window?.decorView
+        wideLayout.value = detectWideOrTv(decor)
 
         val container = FrameLayout(activity).apply {
             setBackgroundColor(BG_INT)
@@ -71,6 +80,10 @@ class ComposeSyncScreen(private val activity: Activity) {
                 container.paddingBottom != bottom
             ) {
                 container.setPadding(left, top, right, bottom)
+            }
+            val nextWide = detectWideOrTv(decor)
+            if (wideLayout.value != nextWide) {
+                wideLayout.value = nextWide
             }
         }
 
@@ -120,7 +133,7 @@ class ComposeSyncScreen(private val activity: Activity) {
             (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher?.addCallback(back)
             backCallback = back
 
-            view.setContent { DeviceSyncScreen(created) }
+            view.setContent { DeviceSyncScreen(created, wideLayout.value) }
             created.start()
         } catch (t: Throwable) {
             close()
@@ -150,6 +163,21 @@ class ComposeSyncScreen(private val activity: Activity) {
         if (DeviceSyncPlugin.currentActivity === activity) {
             DeviceSyncPlugin.currentActivity = null
         }
+    }
+
+    private fun detectWideOrTv(decor: View?): Boolean {
+        val isTv = runCatching {
+            val uiMode = activity.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        }.getOrDefault(false)
+        if (isTv) return true
+
+        val cfgWidthDp = activity.resources.configuration.screenWidthDp
+        if (cfgWidthDp >= 700) return true
+
+        val pxWidth = decor?.width ?: 0
+        val density = activity.resources.displayMetrics.density
+        return pxWidth > 0 && density > 0f && (pxWidth / density) >= 700f
     }
 
     private fun extractSystemInsets(insets: WindowInsets?): IntArray {
@@ -213,7 +241,7 @@ class ComposeSyncScreen(private val activity: Activity) {
 }
 
 @Composable
-private fun DeviceSyncScreen(controller: SyncUiController) {
+private fun DeviceSyncScreen(controller: SyncUiController, isWide: Boolean) {
     val state = controller.state.value
 
     val title = when (state.tab) {
@@ -234,6 +262,38 @@ private fun DeviceSyncScreen(controller: SyncUiController) {
         else -> "Close"
     }
 
+    if (isWide) {
+        Row(
+            Modifier
+                .fillMaxSize()
+                .background(BG),
+        ) {
+            TvSideNavRail(
+                selectedTab = state.tab,
+                enabled = !state.anySyncing,
+                backLabel = backLabel,
+                onSelect = controller::selectTab,
+                onBack = controller::back,
+            )
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 28.dp, vertical = 22.dp),
+            ) {
+                Column(Modifier.widthIn(max = 980.dp).fillMaxWidth()) {
+                    when (state.tab) {
+                        MainTab.CLOUD -> CloudTabContent(state, controller, isWide = true)
+                        MainTab.WIFI -> WifiTabContent(state, controller, isWide = true)
+                        MainTab.GUIDE -> GuideTabContent(state, controller, isWide = true)
+                    }
+                }
+            }
+        }
+        return
+    }
+
     Box(
         Modifier
             .fillMaxSize()
@@ -243,22 +303,22 @@ private fun DeviceSyncScreen(controller: SyncUiController) {
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp)
-                .padding(bottom = 76.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .padding(bottom = 80.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(Modifier.widthIn(max = 620.dp).fillMaxWidth()) {
-                TopBar(
+                MobileHeaderBar(
                     title = title,
                     backLabel = backLabel,
                     onBack = controller::back,
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(14.dp))
 
                 when (state.tab) {
-                    MainTab.CLOUD -> CloudTabContent(state, controller)
-                    MainTab.WIFI -> WifiTabContent(state, controller)
-                    MainTab.GUIDE -> GuideTabContent(state, controller)
+                    MainTab.CLOUD -> CloudTabContent(state, controller, isWide = false)
+                    MainTab.WIFI -> WifiTabContent(state, controller, isWide = false)
+                    MainTab.GUIDE -> GuideTabContent(state, controller, isWide = false)
                 }
             }
         }

@@ -81,8 +81,14 @@ object SyncSession {
     private var server: SyncServer? = null
     private var responder: DiscoveryResponder? = null
 
-    val deviceName: String
+    @Volatile
+    var customDeviceName: String? = null
+
+    val modelName: String
         get() = Build.MODEL?.takeIf { it.isNotBlank() } ?: "android"
+
+    val deviceName: String
+        get() = customDeviceName?.trim()?.takeIf { it.isNotBlank() } ?: modelName
 
     val isHosting: Boolean
         get() = role == Role.HOST && server?.isRunning == true
