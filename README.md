@@ -36,14 +36,14 @@
 
 | Trigger | Timing | Mechanism |
 | :--- | :--- | :--- |
-| **Startup / Profile switch** | `600ms` | Priority pull; quiet top pill ([SyncStatusBanner.kt](src/main/kotlin/com/devicesync/SyncStatusBanner.kt)) only shown outside active video playback (never shows overlays or toasts over `Player` / PiP) |
+| **Startup / Profile switch** | `600ms` | Priority pull; silent background updates (`bookmarksUpdatedEvent` + `reloadLibraryEvent` only, zero overlay toasts/banners during browsing or playback except critical Cloud DB reset alerts outside player) |
 | **Same-LAN instant sync** | `~250ms` | 1-packet UDP broadcast nudge (`UDP 45873`, `3s` dedupe) sent after any push |
 | **Foreground idle keep-fresh** | `12s -> 60s` | Adaptive `ETag` `304` poll (`12s`, `20s`, `40s`, `60s`; `0` primary quota on `304`); paused during active video playback and when backgrounded |
-| **Discrete edits** | `5s` debounce | `VIDEO_WATCH_STATE`, bookmarks, `RESULT_RESUME_WATCHING` delete, plugins/repos (`SharedPreferences` + events) |
+| **Discrete edits** | `5s` (`12s` batch) | `VIDEO_WATCH_STATE`, bookmarks, `RESULT_RESUME_WATCHING` delete, plugins/repos (`SharedPreferences` + events); rapid multi-edits batch into 1–2 pushes |
 | **Playback scrobbling** | `10s` pause / `5m` max | `VIDEO_POS_DUR` slides a `10s` pause/stop detector (`800ms` on app background) with a `5m` checkpoint instead of mid-movie spam |
 
 - **Idle fast-path & `.cs3` SHA cache:** `SyncData.quickSignature()` checks counts/timestamps/plugin versions in memory, and [PluginRepoStore.cachedFileSha256](src/main/kotlin/com/devicesync/PluginRepoStore.kt) caches `.cs3` SHA-256 digests by `(size, mtime)` to avoid repeated binary hashing.
-- **Rate-limit & anti-spam circuit breakers ([SyncHttp.kt](src/main/kotlin/com/devicesync/SyncHttp.kt), [GitHubTrafficGovernor.kt](src/main/kotlin/com/devicesync/GitHubTrafficGovernor.kt)):** Enforces persistent sliding-window `api.github.com` hard caps (`12` bg req/min / `4` bg writes/min / `300` req/hr / `40` writes/hr, with extra interactive reserve headroom) before opening any socket, persists exponential failure backoff (`60s -> 300s -> 900s`) across app restarts, honors `Retry-After`/`X-RateLimit-Reset`/`X-Poll-Interval`, pauses polling pre-emptively when `X-RateLimit-Remaining <= 25`, adds randomized poll/wakeup jitter, and retries `409`/`422`/`404` write conflicts up to `3` times.
+- **Rate-limit & anti-spam circuit breakers ([SyncHttp.kt](src/main/kotlin/com/devicesync/SyncHttp.kt), [GitHubTrafficGovernor.kt](src/main/kotlin/com/devicesync/GitHubTrafficGovernor.kt)):** Enforces persistent sliding-window `api.github.com` hard caps (`40` bg req/min / `20` bg writes/min / `600` req/hr / `150` writes/hr, with extra interactive reserve headroom and silent dirty re-queue on deferrals) before opening any socket, persists exponential failure backoff (`60s -> 300s -> 900s`) across app restarts, honors `Retry-After`/`X-RateLimit-Reset`/`X-Poll-Interval`, pauses polling pre-emptively when `X-RateLimit-Remaining <= 25`, adds randomized poll/wakeup jitter, and retries `409`/`422`/`404` write conflicts up to `3` times.
 - **Zero-reload list updates ([SyncData.kt](src/main/kotlin/com/devicesync/SyncData.kt)):** Fires only the CloudStream events needed for what actually changed (`bookmarksUpdatedEvent` -> `reloadStored()` for Continue Watching & Bookmarks + `reloadLibraryEvent` for Library, `afterPluginsLoadedEvent(false)`/`afterRepositoryLoadedEvent` only on plugin/repo edits — never `reloadHomeEvent(true)`).
 
 ---

@@ -40,6 +40,7 @@ object AutoSync {
     private const val MIN_IDLE_RESUME_MS = 8_000L
     private const val NUDGE_DEBOUNCE_MS = 3_000L
     private const val ACTION_DEBOUNCE_MS = 5_000L
+    private const val MAX_DISCRETE_BATCH_WAIT_MS = 12_000L
     private const val PLAYBACK_PAUSE_FLUSH_MS = 10_000L
     private const val LONG_PLAY_CHECKPOINT_MS = 300_000L
     private const val PLAYBACK_QUIET_WINDOW_MS = 15_000L
@@ -95,6 +96,12 @@ object AutoSync {
 
     @Volatile
     private var cachedPlayerViewId: Int? = null
+
+    @Volatile
+    private var cachedPlayerBgId: Int? = null
+
+    @Volatile
+    private var cachedPlayerLoadingId: Int? = null
 
     private val bookmarkListener: (Boolean) -> Unit = { _ ->
         if (!isSuppressed()) {
@@ -350,6 +357,18 @@ object AutoSync {
         if (playerViewId != 0 && runCatching { activity.findViewById<View>(playerViewId)?.isShown == true }.getOrDefault(false)) {
             return true
         }
+        val playerBgId = cachedPlayerBgId ?: res.getIdentifier("player_background", "id", pkg).also {
+            cachedPlayerBgId = it
+        }
+        if (playerBgId != 0 && runCatching { activity.findViewById<View>(playerBgId)?.isShown == true }.getOrDefault(false)) {
+            return true
+        }
+        val playerLoadingId = cachedPlayerLoadingId ?: res.getIdentifier("player_loading_overlay", "id", pkg).also {
+            cachedPlayerLoadingId = it
+        }
+        if (playerLoadingId != 0 && runCatching { activity.findViewById<View>(playerLoadingId)?.isShown == true }.getOrDefault(false)) {
+            return true
+        }
 
         val decor = activity.window?.decorView ?: return false
         val statusBarHidden = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -382,12 +401,19 @@ object AutoSync {
         val now = SyncClock.monotonicMs()
         val profile = activeProfileIndex()
         if (isDiscreteAction) {
-            synchronized(stateLock) {
+            val desiredDelay = synchronized(stateLock) {
                 dirtyProfiles += profile
                 idlePollTier = 0
                 if (discreteDirtySinceMs == 0L) discreteDirtySinceMs = now
+                val targetAt = minOf(now + ACTION_DEBOUNCE_MS, discreteDirtySinceMs + MAX_DISCRETE_BATCH_WAIT_MS)
+                (targetAt - now).coerceAtLeast(1_200L)
             }
-            scheduleSync(delayMs = ACTION_DEBOUNCE_MS, showBanner = false, forceImmediateWindow = false)
+            scheduleSync(
+                delayMs = desiredDelay,
+                showBanner = false,
+                forceImmediateWindow = false,
+                slideDeadline = true,
+            )
             return
         }
 
@@ -424,6 +450,7 @@ object AutoSync {
         showBanner: Boolean,
         forceImmediateWindow: Boolean,
         slidePlaybackDeadline: Boolean = false,
+        slideDeadline: Boolean = false,
     ) {
         if (!started) return
         val ctx = appContext ?: return
@@ -440,6 +467,8 @@ object AutoSync {
             if (pendingRunnable != null && !forceImmediateWindow) {
                 if (slidePlaybackDeadline) {
                     if (pendingDueAtMs <= monoNow + 1_500L || discreteDirtySinceMs > 0L) return
+                } else if (slideDeadline) {
+                    // Wait cleanly inside MAX_DISCRETE_BATCH_WAIT_MS instead of shortening or double-posting.
                 } else if (pendingDueAtMs <= desiredDueAt) {
                     return
                 }
@@ -555,24 +584,25 @@ object AutoSync {
         if (backoff > 0L && lastAttempt != null && monoNow - lastAttempt < backoff) return
         if (!inFlight.compareAndSet(false, true)) return
 
-        synchronized(stateLock) {
+        val hadDirtyProfile = synchronized(stateLock) {
+            val dirty = profile in dirtyProfiles || discreteDirtySinceMs > 0L || playbackDirtySinceMs > 0L
             dirtyProfiles.remove(profile)
             discreteDirtySinceMs = 0L
             playbackDirtySinceMs = 0L
             lastAttemptByProfile[profile] = monoNow
             lastBackgroundRunMonoMs = monoNow
+            dirty
         }
 
         val activeUi = {
             (currentResumedActivity() ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
                 ?.takeIf { !it.isDestroyed && !it.isFinishing }
         }
-        if (showBanner && !isPlaybackUiOpen(activeUi())) {
-            SyncStatusBanner.show(activeUi(), "Switching profile sync...", inProgress = true, autoHideMs = 4_000L)
-        }
+        // Keep background sync silent so overlays/toasts never annoy playback or rapid browsing.
+        SyncStatusBanner.hide()
 
         Thread {
-            var shouldRescheduleDirty = false
+            var rescheduleDelayMs: Long? = null
             try {
                 val activity = activeUi()
                 val syncPlugins = GitHubSync.isAutoSyncPluginsEnabled(context)
@@ -593,55 +623,49 @@ object AutoSync {
                             (idlePollTier + 1).coerceAtMost(FOREGROUND_POLL_STEPS_MS.lastIndex)
                         }
                     }
+                    SyncStatusBanner.hide()
+                } else if (res.resetDetected) {
+                    recordSuccess()
                     if (!suppressOverlay) {
-                        when {
-                            res.localChangeCount > 0 ->
-                                SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 2_200L)
-                            res.pushed ->
-                                SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_600L)
-                            showBanner ->
-                                SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_000L)
-                        }
+                        SyncStatusBanner.show(
+                            activeUi(),
+                            res.shortBannerText(),
+                            inProgress = false,
+                            isError = true,
+                            autoHideMs = 3_000L,
+                        )
                     } else {
                         SyncStatusBanner.hide()
                     }
-                } else {
-                    if (res.resetDetected) {
-                        recordSuccess()
-                        if (!suppressOverlay) {
-                            SyncStatusBanner.show(
-                                activeUi(),
-                                res.shortBannerText(),
-                                inProgress = false,
-                                isError = true,
-                                autoHideMs = 3_000L,
-                            )
-                        }
-                    } else {
-                        val fails = GitHubTrafficGovernor.recordBackgroundFailure(GitHubAuth.prefs(context))
-                        consecutiveFailures.set(fails)
-                        if (!suppressOverlay && (showBanner || fails == 1)) {
-                            SyncStatusBanner.show(
-                                activeUi(),
-                                res.shortBannerText(),
-                                inProgress = false,
-                                isError = true,
-                                autoHideMs = 2_800L,
-                            )
-                        }
+                } else if (res.localThrottleWaitMs > 0L) {
+                    // Deferred by local anti-spam / cooldown: keep dirty state queued quietly
+                    // without incrementing failure backoff or showing any error banner.
+                    synchronized(stateLock) {
+                        if (hadDirtyProfile) dirtyProfiles += profile
                     }
+                    rescheduleDelayMs = res.localThrottleWaitMs + GitHubTrafficGovernor.jitterMs(300L, 1_500L)
+                    SyncStatusBanner.hide()
+                } else {
+                    val fails = GitHubTrafficGovernor.recordBackgroundFailure(GitHubAuth.prefs(context))
+                    consecutiveFailures.set(fails)
+                    synchronized(stateLock) {
+                        if (hadDirtyProfile) dirtyProfiles += profile
+                    }
+                    SyncStatusBanner.hide()
                 }
             } catch (_: Exception) {
                 val fails = GitHubTrafficGovernor.recordBackgroundFailure(GitHubAuth.prefs(context))
                 consecutiveFailures.set(fails)
-                if (showBanner || fails == 1) SyncStatusBanner.hide()
-            } finally {
                 synchronized(stateLock) {
-                    shouldRescheduleDirty = activeProfileIndex() in dirtyProfiles
+                    if (hadDirtyProfile) dirtyProfiles += profile
                 }
+                SyncStatusBanner.hide()
+            } finally {
+                val dirtyPending = synchronized(stateLock) { activeProfileIndex() in dirtyProfiles }
                 inFlight.set(false)
-                if (shouldRescheduleDirty && started && GitHubSync.isAutoSyncEnabled(context)) {
-                    scheduleSync(delayMs = ACTION_DEBOUNCE_MS, showBanner = false, forceImmediateWindow = false)
+                val retryDelay = rescheduleDelayMs ?: if (dirtyPending) ACTION_DEBOUNCE_MS else null
+                if (retryDelay != null && started && GitHubSync.isAutoSyncEnabled(context)) {
+                    scheduleSync(delayMs = retryDelay, showBanner = false, forceImmediateWindow = false)
                 }
             }
         }.apply {

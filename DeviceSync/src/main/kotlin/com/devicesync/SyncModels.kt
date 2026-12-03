@@ -600,6 +600,7 @@ data class SyncResult(
     val pluginsRepaired: Int = 0,
     val pushed: Boolean = false,
     val resetDetected: Boolean = false,
+    val localThrottleWaitMs: Long = 0L,
 ) {
     val localChangeCount: Int
         get() = historyAdded + historyUpdated + historyDeleted +

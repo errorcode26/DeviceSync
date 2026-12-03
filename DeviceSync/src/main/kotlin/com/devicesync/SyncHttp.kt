@@ -29,6 +29,7 @@ data class HttpResult(
     val rateLimitRemaining: Int = -1,
     val rateLimitResetMs: Long = 0L,
     val pollIntervalMs: Long = 0L,
+    val isLocalThrottle: Boolean = false,
 ) {
     val ok: Boolean get() = code in 200..299 && error == null
 
@@ -89,6 +90,7 @@ object SyncHttp {
                 body = null,
                 error = "Local anti-spam guard active. Paused ${(governorWaitMs / 1_000L).coerceAtLeast(1L)}s to protect your GitHub quota.",
                 retryAfterMs = governorWaitMs,
+                isLocalThrottle = true,
             )
         }
         val bytes = jsonBody?.toByteArray(Charsets.UTF_8)

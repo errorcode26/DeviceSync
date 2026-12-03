@@ -544,13 +544,16 @@ object GitHubSync {
 
             if (!scope.any) return failSync(prefs, accountIdx, started, "Pick at least one thing to sync.")
             val utcNow = SyncClock.nowUtcMs()
-            if (isBackground &&
-                (utcNow < rateLimitedUntilMs(context) || GitHubTrafficGovernor.backgroundBackoffRemainingMs(prefs, utcNow) > 0L)
-            ) {
+            val cooldownLeft = maxOf(
+                rateLimitedUntilMs(context) - utcNow,
+                GitHubTrafficGovernor.backgroundBackoffRemainingMs(prefs, utcNow),
+            ).coerceAtLeast(0L)
+            if (isBackground && cooldownLeft > 0L) {
                 return SyncResult(
                     ok = false,
                     message = "Waiting for GitHub cooldown.",
                     durationMs = SyncClock.monotonicMs() - started,
+                    localThrottleWaitMs = cooldownLeft,
                 )
             }
 
@@ -874,17 +877,21 @@ object GitHubSync {
         errors: List<String> = emptyList(),
         resetDetected: Boolean = false,
     ): SyncResult {
-        prefs.edit()
-            .putString("last_sync_error_$accountIdx", msg)
-            .remove("last_local_digest_$accountIdx")
-            .remove("last_quick_sig_$accountIdx")
-            .apply()
+        val localThrottleWait = GitHubTrafficGovernor.currentLocalThrottleWaitMs()
+        if (localThrottleWait <= 0L) {
+            prefs.edit()
+                .putString("last_sync_error_$accountIdx", msg)
+                .remove("last_local_digest_$accountIdx")
+                .remove("last_quick_sig_$accountIdx")
+                .apply()
+        }
         return SyncResult(
             ok = false,
             message = msg,
             durationMs = SyncClock.monotonicMs() - startedMs,
             errors = errors,
             resetDetected = resetDetected,
+            localThrottleWaitMs = localThrottleWait,
         )
     }
 

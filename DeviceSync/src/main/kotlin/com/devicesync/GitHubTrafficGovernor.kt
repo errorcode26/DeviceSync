@@ -20,15 +20,15 @@ internal object GitHubTrafficGovernor {
     private const val ONE_HOUR_MS = 3_600_000L
     private const val MIN_BLOCK_WAIT_MS = 5_000L
 
-    internal const val BG_REQUESTS_PER_MIN = 12
-    internal const val BG_REQUESTS_PER_HOUR = 300
-    internal const val BG_WRITES_PER_MIN = 4
-    internal const val BG_WRITES_PER_HOUR = 40
+    internal const val BG_REQUESTS_PER_MIN = 40
+    internal const val BG_REQUESTS_PER_HOUR = 600
+    internal const val BG_WRITES_PER_MIN = 20
+    internal const val BG_WRITES_PER_HOUR = 150
 
-    internal const val TOTAL_REQUESTS_PER_MIN = 20
-    internal const val TOTAL_REQUESTS_PER_HOUR = 450
-    internal const val TOTAL_WRITES_PER_MIN = 8
-    internal const val TOTAL_WRITES_PER_HOUR = 60
+    internal const val TOTAL_REQUESTS_PER_MIN = 60
+    internal const val TOTAL_REQUESTS_PER_HOUR = 900
+    internal const val TOTAL_WRITES_PER_MIN = 30
+    internal const val TOTAL_WRITES_PER_HOUR = 220
 
     internal val BACKOFF_STEPS_MS = longArrayOf(60_000L, 300_000L, 900_000L)
 
@@ -42,13 +42,16 @@ internal object GitHubTrafficGovernor {
     private val inMemoryWriteTs = mutableListOf<Long>()
 
     private val backgroundScope = ThreadLocal<Boolean>()
+    private val localThrottleWaitThread = ThreadLocal<Long>()
 
     inline fun <T> withTrafficScope(isBackground: Boolean, block: () -> T): T {
-        val prev = enterTrafficScope(isBackground)
+        val prevBg = enterTrafficScope(isBackground)
+        val prevThrottle = enterThrottleTracker()
         return try {
             block()
         } finally {
-            leaveTrafficScope(prev)
+            leaveTrafficScope(prevBg)
+            leaveThrottleTracker(prevThrottle)
         }
     }
 
@@ -63,6 +66,20 @@ internal object GitHubTrafficGovernor {
     internal fun leaveTrafficScope(previous: Boolean?) {
         if (previous == null) backgroundScope.remove() else backgroundScope.set(previous)
     }
+
+    @PublishedApi
+    internal fun enterThrottleTracker(): Long? {
+        val prev = localThrottleWaitThread.get()
+        localThrottleWaitThread.set(0L)
+        return prev
+    }
+
+    @PublishedApi
+    internal fun leaveThrottleTracker(previous: Long?) {
+        if (previous == null) localThrottleWaitThread.remove() else localThrottleWaitThread.set(previous)
+    }
+
+    fun currentLocalThrottleWaitMs(): Long = localThrottleWaitThread.get() ?: 0L
 
     fun isInBackgroundScope(): Boolean = backgroundScope.get() == true
 
@@ -118,7 +135,9 @@ internal object GitHubTrafficGovernor {
         }
 
         if (blockUntil > nowMs) {
-            return@synchronized (blockUntil - nowMs).coerceIn(MIN_BLOCK_WAIT_MS, ONE_HOUR_MS)
+            val waitMs = (blockUntil - nowMs).coerceIn(MIN_BLOCK_WAIT_MS, ONE_HOUR_MS)
+            localThrottleWaitThread.set(maxOf(localThrottleWaitThread.get() ?: 0L, waitMs))
+            return@synchronized waitMs
         }
 
         reqList += nowMs

@@ -997,7 +997,7 @@ internal object GitHubRepoStore {
     }
 
     private fun observeRateLimitHeaders(context: Context, res: HttpResult) {
-        if (res.code == 0) return
+        if (res.code == 0 || res.isLocalThrottle) return
         val now = SyncClock.nowUtcMs()
         val cooldownUntil = computeRateLimitCooldownUntilMs(res, now)
         val store = GitHubAuth.prefs(context)

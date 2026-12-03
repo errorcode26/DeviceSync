@@ -264,9 +264,14 @@ class SyncProtocolTest {
         var now = 1_796_000_000_000L
         val apiUrl = "https://api.github.com/repos/user/cloudstream-devicesync-data/contents/p_0"
 
-        // Fill background read budget (12/min), then verify #13 is blocked locally.
-        repeat(GitHubTrafficGovernor.BG_REQUESTS_PER_MIN) { i ->
-            assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = true, nowMs = now + i * 10L))
+        // Rapid deletes/edits within a minute (e.g., 15 writes) succeed smoothly without blocking,
+        // while filling the full background read budget (BG_REQUESTS_PER_MIN) hard-stops #41+.
+        repeat(15) { i ->
+            assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "PUT", prefs = prefs, isBackground = true, nowMs = now + i * 10L))
+        }
+        val readsLeft = GitHubTrafficGovernor.BG_REQUESTS_PER_MIN - 15
+        repeat(readsLeft) { i ->
+            assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = true, nowMs = now + 200L + i))
         }
         val bgBlockedWait = GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = true, nowMs = now + 1_000L)
         assertTrue(bgBlockedWait >= 5_000L)
@@ -281,14 +286,15 @@ class SyncProtocolTest {
         // Local LAN/device sync URLs are never throttled by the GitHub governor.
         assertEquals(0L, GitHubTrafficGovernor.tryAcquire("http://192.168.1.50:45871/ping", "GET", prefs = prefs, isBackground = true, nowMs = now + 1_500L))
 
-        // After 1 minute rolls over, test write budget cap separately.
+        // After 1 minute rolls over, test full write budget cap (BG_WRITES_PER_MIN).
         now += 61_000L
         repeat(GitHubTrafficGovernor.BG_WRITES_PER_MIN) { i ->
             assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "PUT", prefs = prefs, isBackground = true, nowMs = now + i * 10L))
         }
         assertTrue(GitHubTrafficGovernor.tryAcquire(apiUrl, "PATCH", prefs = prefs, isBackground = true, nowMs = now + 200L) > 0L)
 
-        // Verify SyncHttp.apiRequest rejects over-cap api.github.com calls synchronously without opening a socket.
+        // Verify SyncHttp.apiRequest rejects over-cap api.github.com calls synchronously without opening a socket,
+        // and marks isLocalThrottle = true so real GitHub rate-limit cooldown / error backoff are not poisoned.
         GitHubTrafficGovernor.clearInMemoryForTest()
         try {
             GitHubTrafficGovernor.withTrafficScope(isBackground = true) {
@@ -297,8 +303,10 @@ class SyncProtocolTest {
                 }
                 val blocked = SyncHttp.apiRequest(apiUrl, "GET")
                 assertEquals(429, blocked.code)
+                assertTrue(blocked.isLocalThrottle)
                 assertTrue(blocked.retryAfterMs >= 5_000L)
                 assertTrue(blocked.error!!.contains("anti-spam guard"))
+                assertTrue(GitHubTrafficGovernor.currentLocalThrottleWaitMs() >= 5_000L)
             }
         } finally {
             GitHubTrafficGovernor.clearInMemoryForTest()
