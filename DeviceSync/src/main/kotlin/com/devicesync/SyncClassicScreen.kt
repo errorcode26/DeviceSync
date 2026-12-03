@@ -221,9 +221,11 @@ class ClassicSyncScreen(private val activity: Activity) {
         layout.addView(peerLine)
 
         val pluginsBox = checkBox("Plugins and repositories", true)
+        val settingsBox = checkBox("Plugin settings", true)
         val historyBox = checkBox("Watch history", true)
         val bookmarksBox = checkBox("Bookmarks", true)
         layout.addView(pluginsBox)
+        layout.addView(settingsBox)
         layout.addView(historyBox)
         layout.addView(bookmarksBox)
 
@@ -232,6 +234,7 @@ class ClassicSyncScreen(private val activity: Activity) {
                 plugins = pluginsBox.isChecked,
                 history = historyBox.isChecked,
                 bookmarks = bookmarksBox.isChecked,
+                pluginSettings = settingsBox.isChecked,
             )
             if (!scope.any) {
                 statusView.text = "Pick at least one thing to sync."
@@ -239,6 +242,7 @@ class ClassicSyncScreen(private val activity: Activity) {
             }
 
             pluginsBox.isEnabled = false
+            settingsBox.isEnabled = false
             historyBox.isEnabled = false
             bookmarksBox.isEnabled = false
             statusView.text = "Starting..."
@@ -246,6 +250,7 @@ class ClassicSyncScreen(private val activity: Activity) {
             SyncSession.startGuestSync(activity, scope) { result ->
                 statusView.text = result.summary()
                 pluginsBox.isEnabled = true
+                settingsBox.isEnabled = true
                 historyBox.isEnabled = true
                 bookmarksBox.isEnabled = true
             }
@@ -394,11 +399,13 @@ class ClassicSyncScreen(private val activity: Activity) {
             setOnCheckedChangeListener { _, checked -> GitHubSync.setAutoSyncPlugins(activity, checked) }
         }
         val pluginsBox = checkBox("Plugins and repositories", true)
+        val settingsBox = checkBox("Plugin settings", true)
         val historyBox = checkBox("Watch history", true)
         val bookmarksBox = checkBox("Bookmarks", true)
         layout.addView(autoBox)
         layout.addView(autoPluginsBox)
         layout.addView(pluginsBox)
+        layout.addView(settingsBox)
         layout.addView(historyBox)
         layout.addView(bookmarksBox)
 
@@ -422,7 +429,12 @@ class ClassicSyncScreen(private val activity: Activity) {
         loadClassicPreview()
 
         fun runClassicSync(direction: GitHubSync.SyncDirection) {
-            val scope = SyncScope(pluginsBox.isChecked, historyBox.isChecked, bookmarksBox.isChecked)
+            val scope = SyncScope(
+                plugins = pluginsBox.isChecked,
+                history = historyBox.isChecked,
+                bookmarks = bookmarksBox.isChecked,
+                pluginSettings = settingsBox.isChecked,
+            )
             if (!scope.any) {
                 statusView.text = "Pick at least one thing to sync."
                 return

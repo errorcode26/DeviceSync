@@ -28,6 +28,9 @@ data class MergePlan(
     val pluginTombstonesToStore: List<KeyTombstone> = emptyList(),
     val repoTombstonesToStore: List<KeyTombstone> = emptyList(),
     val repoWriteTimes: Map<String, Long> = emptyMap(),
+    val pluginSettingsToWrite: List<PluginSettingRecord> = emptyList(),
+    val pluginSettingsToDelete: List<String> = emptyList(),
+    val pluginSettingTombstonesToStore: List<KeyTombstone> = emptyList(),
     val clockSkewClampedCount: Int = 0,
 ) {
     val isEmpty: Boolean
@@ -36,7 +39,8 @@ data class MergePlan(
             pluginsToInstall.isEmpty() && pluginsToDelete.isEmpty() &&
             reposToAdd.isEmpty() && reposToDelete.isEmpty() &&
             watchedWrites.isEmpty() && watchedDeletes.isEmpty() &&
-            episodeProgressWrites.isEmpty() && episodeProgressDeletes.isEmpty()
+            episodeProgressWrites.isEmpty() && episodeProgressDeletes.isEmpty() &&
+            pluginSettingsToWrite.isEmpty() && pluginSettingsToDelete.isEmpty()
 }
 
 /**
@@ -84,6 +88,7 @@ object MergePlanner {
         val repo = planRepos(local, safeRemote)
         val wat = planWatched(local, safeRemote, localOriginId, remoteOriginId)
         val prog = planEpisodeProgress(local, safeRemote, hist)
+        val settings = planPluginSettings(local, safeRemote, localOriginId, remoteOriginId)
 
         return MergePlan(
             historyWrites = hist.writes,
@@ -110,6 +115,9 @@ object MergePlanner {
             pluginTombstonesToStore = plug.tombstonesToStore,
             repoTombstonesToStore = repo.tombstonesToStore,
             repoWriteTimes = repo.writeTimes,
+            pluginSettingsToWrite = settings.writes,
+            pluginSettingsToDelete = settings.deletes,
+            pluginSettingTombstonesToStore = settings.tombstonesToStore,
             clockSkewClampedCount = clampedCount,
         )
     }
@@ -155,6 +163,10 @@ object MergePlanner {
             if (t != w.updatedAt) w.copy(updatedAt = t) else w
         }
         val safeRepoTimes = payload.repoUpdatedAt.mapValues { (_, t) -> clamp(t) }
+        val safePluginSettings = payload.pluginSettings.map { s ->
+            val t = clamp(s.updatedAt)
+            if (t != s.updatedAt) s.copy(updatedAt = t) else s
+        }
         fun clampTombs(list: List<Tombstone>) = list.map { t ->
             val ct = clamp(t.time)
             if (ct != t.time) t.copy(time = ct) else t
@@ -175,11 +187,13 @@ object MergePlanner {
                 plugins = safePlugins,
                 watchedEpisodes = safeWatched,
                 repoUpdatedAt = safeRepoTimes,
+                pluginSettings = safePluginSettings,
                 historyTombstones = clampTombs(payload.historyTombstones),
                 bookmarkTombstones = clampTombs(payload.bookmarkTombstones),
                 watchedTombstones = clampTombs(payload.watchedTombstones),
                 pluginTombstones = clampKeyTombs(payload.pluginTombstones),
                 repoTombstones = clampKeyTombs(payload.repoTombstones),
+                pluginSettingTombstones = clampKeyTombs(payload.pluginSettingTombstones),
             )
         }
         return safePayload to clamped
@@ -222,6 +236,12 @@ object MergePlanner {
         val deletes: List<Int>,
         val tombstonesToStore: List<Tombstone>,
         val added: Int,
+    )
+
+    private class PluginSettingsPlan(
+        val writes: List<PluginSettingRecord>,
+        val deletes: List<String>,
+        val tombstonesToStore: List<KeyTombstone>,
     )
 
     private fun planHistory(
@@ -335,38 +355,109 @@ object MergePlanner {
         return BookmarkPlan(writes, deletes, tombstonesToStore, added, updated)
     }
 
+    internal fun canonicalPluginKey(internalName: String): String = internalName.trim().lowercase()
+
     private fun planPlugins(local: SyncPayload, remote: SyncPayload): PluginPlan {
         // Note to self from v23: yes, making plugins add-only turned uninstall into an infinite zombie loop.
         // Now plugins AND user repos get proper tombstones too so deleted actually stays dead.
-        val localPlugins = local.plugins.associateBy { it.internalName }
-        val localTombs = local.pluginTombstones.associateBy { it.key }
-        val remoteTombs = remote.pluginTombstones.associateBy { it.key }
+        val localPlugins = local.plugins.associateBy { canonicalPluginKey(it.internalName) }
+        val localTombs = maxKeyMap(local.pluginTombstones, ::canonicalPluginKey)
+        val remoteTombs = maxKeyMap(remote.pluginTombstones, ::canonicalPluginKey)
+        val dedupedRemote = linkedMapOf<String, PluginRecord>()
+        remote.plugins.forEach { cand ->
+            val key = canonicalPluginKey(cand.internalName)
+            if (key.isEmpty()) return@forEach
+            val cur = dedupedRemote[key]
+            if (cur == null || cand.version > cur.version ||
+                (cand.version == cur.version && cand.updatedAt > cur.updatedAt)
+            ) {
+                dedupedRemote[key] = cand
+            }
+        }
         val written = mutableSetOf<String>()
 
-        val toInstall = remote.plugins.filter { candidate ->
+        val toInstall = dedupedRemote.values.filter { candidate ->
             if (candidate.internalName.equals("DeviceSync", ignoreCase = true)) return@filter false
-            val rTomb = remoteTombs[candidate.internalName]
-            if (rTomb != null && rTomb.time >= candidate.updatedAt) return@filter false
-            val lTomb = localTombs[candidate.internalName]
-            if (lTomb != null && lTomb.time >= candidate.updatedAt) return@filter false
+            val key = canonicalPluginKey(candidate.internalName)
+            val rTomb = remoteTombs[key]
+            if (rTomb != null && rTomb >= candidate.updatedAt) return@filter false
+            val lTomb = localTombs[key]
+            if (lTomb != null && lTomb >= candidate.updatedAt) return@filter false
 
-            val mine = localPlugins[candidate.internalName]
+            val mine = localPlugins[key]
             val install = mine == null || candidate.version > mine.version
-            if (install) written += candidate.internalName
+            if (install) written += key
             install
         }
 
         val toDelete = remote.pluginTombstones.mapNotNull { tomb ->
-            if (tomb.key.equals("DeviceSync", ignoreCase = true)) return@mapNotNull null
+            val key = canonicalPluginKey(tomb.key)
+            if (key.isEmpty() || key == "devicesync" || key in written) return@mapNotNull null
+            val mine = localPlugins[key] ?: return@mapNotNull null
+            if (mine.updatedAt <= tomb.time) mine.internalName else null
+        }.distinct()
+
+        val deletedKeys = toDelete.mapTo(mutableSetOf(), ::canonicalPluginKey)
+        val live = (localPlugins.keys - deletedKeys) + written
+        val tombstonesToStore = remote.pluginTombstones.filter { canonicalPluginKey(it.key) !in live }
+
+        return PluginPlan(toInstall, toDelete, tombstonesToStore)
+    }
+
+    private fun maxKeyMap(source: List<KeyTombstone>, canon: (String) -> String): Map<String, Long> {
+        if (source.isEmpty()) return emptyMap()
+        val out = linkedMapOf<String, Long>()
+        source.forEach { t ->
+            val k = canon(t.key)
+            if (k.isNotBlank()) out[k] = maxOf(out[k] ?: 0L, t.time)
+        }
+        return out
+    }
+
+    private fun planPluginSettings(
+        local: SyncPayload,
+        remote: SyncPayload,
+        localOriginId: String,
+        remoteOriginId: String,
+    ): PluginSettingsPlan {
+        val localSettings = local.pluginSettings.associateBy { it.key }
+        val localTombs = local.pluginSettingTombstones.associateBy { it.key }
+        val remoteTombs = remote.pluginSettingTombstones.associateBy { it.key }
+        val incoming = remote.pluginSettings
+            .groupBy { it.key }
+            .mapValues { (_, rows) -> rows.maxByOrNull { it.updatedAt }!! }
+
+        val writes = mutableListOf<PluginSettingRecord>()
+        val written = mutableSetOf<String>()
+
+        incoming.forEach { (key, record) ->
+            val rTomb = remoteTombs[key]
+            val lTomb = localTombs[key]
+            if ((rTomb != null && rTomb.time >= record.updatedAt) ||
+                (lTomb != null && lTomb.time >= record.updatedAt)
+            ) {
+                return@forEach
+            }
+            val mine = localSettings[key]
+            val shouldWrite = mine == null ||
+                (winsLww(record.updatedAt, mine.updatedAt, remoteOriginId, localOriginId) &&
+                    (record.valueType != mine.valueType || record.value != mine.value))
+            if (shouldWrite) {
+                writes += record
+                written += key
+            }
+        }
+
+        val deletes = remote.pluginSettingTombstones.mapNotNull { tomb ->
             if (tomb.key in written) return@mapNotNull null
-            val mine = localPlugins[tomb.key] ?: return@mapNotNull null
+            val mine = localSettings[tomb.key] ?: return@mapNotNull null
             if (mine.updatedAt <= tomb.time) tomb.key else null
         }.distinct()
 
-        val live = (localPlugins.keys - toDelete.toSet()) + written
-        val tombstonesToStore = remote.pluginTombstones.filter { it.key !in live }
+        val live = (localSettings.keys - deletes.toSet()) + written
+        val tombstonesToStore = remote.pluginSettingTombstones.filter { it.key !in live }
 
-        return PluginPlan(toInstall, toDelete, tombstonesToStore)
+        return PluginSettingsPlan(writes, deletes, tombstonesToStore)
     }
 
     private fun planRepos(local: SyncPayload, remote: SyncPayload): RepoPlan {
@@ -607,19 +698,32 @@ object MergePlanner {
             }
         }
 
-        val plugTombs = maxKeyTombstones(safeDocs, { it.pluginTombstones }) { it }
+        val plugTombs = maxKeyTombstones(safeDocs, { it.pluginTombstones }, ::canonicalPluginKey)
         val (_, livePlug) = foldRecords(
             docs = safeDocs,
             items = { it.plugins },
-            key = { it.internalName },
+            key = { canonicalPluginKey(it.internalName) },
             time = { it.updatedAt },
-            tombTime = { plugTombs[it.internalName]?.time },
+            tombTime = { plugTombs[canonicalPluginKey(it.internalName)]?.time },
             isNewer = { cand, candOrig, cur, curOrig ->
                 cand.version > cur.version ||
                     (cand.version == cur.version && winsLww(cand.updatedAt, cur.updatedAt, candOrig, curOrig))
             },
         )
-        val livePlugNames = livePlug.mapTo(HashSet()) { it.internalName }
+        val livePlugNames = livePlug.mapTo(HashSet()) { canonicalPluginKey(it.internalName) }
+
+        val settingTombs = maxKeyTombstones(safeDocs, { it.pluginSettingTombstones }) { it }
+        val (_, liveSettings) = foldRecords(
+            docs = safeDocs,
+            items = { it.pluginSettings },
+            key = { it.key },
+            time = { it.updatedAt },
+            tombTime = { settingTombs[it.key]?.time },
+            isNewer = { cand, candOrig, cur, curOrig ->
+                winsLww(cand.updatedAt, cur.updatedAt, candOrig, curOrig)
+            },
+        )
+        val liveSettingKeys = liveSettings.mapTo(HashSet()) { it.key }
 
         val repoTombsByCanon = maxKeyTombstones(safeDocs, { it.repoTombstones }, ::canonicalRepoUrl)
         val repoByCanon = LinkedHashMap<String, Pair<String, Long>>()
@@ -663,9 +767,11 @@ object MergePlanner {
             watchedEpisodes = liveWat.sortedBy { it.id },
             episodeProgress = epById.values.sortedBy { it.episodeId },
             watchedTombstones = watTombs.values.filter { it.id !in liveWatIds },
-            pluginTombstones = plugTombs.values.filter { it.key !in livePlugNames },
+            pluginTombstones = plugTombs.values.filter { canonicalPluginKey(it.key) !in livePlugNames },
             repoTombstones = repoTombsByCanon.filterKeys { it !in liveRepoCanons }.values.toList(),
             repoUpdatedAt = liveRepoUpdatedAt,
+            pluginSettings = liveSettings.sortedBy { it.key },
+            pluginSettingTombstones = settingTombs.values.filter { it.key !in liveSettingKeys },
             knownDevices = mergedDevices.values.toList(),
             dbEpoch = safeDocs.maxOf { it.dbEpoch },
             hlcTime = safeDocs.maxOf { it.hlcTime },
@@ -738,9 +844,23 @@ object MergePlanner {
             peer = peer.plugins,
             enabled = scope.plugins,
             fallback = { existingSelfDelta?.plugins.orEmpty() },
-            key = { it.internalName },
+            key = { canonicalPluginKey(it.internalName) },
             aheadOfBase = { pl, b -> pl.version > b.version || pl.updatedAt > b.updatedAt },
             aheadOfPeer = { pl, pr -> pl.version > pr.version || pl.updatedAt > pr.updatedAt },
+        )
+        val deltaSettings = deltaEntries(
+            merged = mergedLocal.pluginSettings,
+            base = base.pluginSettings,
+            peer = peer.pluginSettings,
+            enabled = scope.pluginSettings,
+            fallback = { existingSelfDelta?.pluginSettings.orEmpty() },
+            key = { it.key },
+            aheadOfBase = { ps, b ->
+                ps.updatedAt > b.updatedAt || (ps.updatedAt == b.updatedAt && (ps.valueType != b.valueType || ps.value != b.value))
+            },
+            aheadOfPeer = { ps, p ->
+                ps.updatedAt > p.updatedAt || (ps.updatedAt == p.updatedAt && (ps.valueType != p.valueType || ps.value != p.value))
+            },
         )
 
         val deltaRepos: List<String>
@@ -796,13 +916,18 @@ object MergePlanner {
             ),
             pluginTombstones = deltaTombstones(
                 mergedLocal.pluginTombstones, base.pluginTombstones, peer.pluginTombstones,
-                scope.plugins, { existingSelfDelta?.pluginTombstones.orEmpty() }, { it.key }, { it.time },
+                scope.plugins, { existingSelfDelta?.pluginTombstones.orEmpty() }, { canonicalPluginKey(it.key) }, { it.time },
             ),
             repoTombstones = deltaTombstones(
                 mergedLocal.repoTombstones, base.repoTombstones, peer.repoTombstones,
                 scope.plugins, { existingSelfDelta?.repoTombstones.orEmpty() }, { canonicalRepoUrl(it.key) }, { it.time },
             ).filter { canonicalRepoUrl(it.key).isNotBlank() },
             repoUpdatedAt = deltaRepoTimes,
+            pluginSettings = deltaSettings,
+            pluginSettingTombstones = deltaTombstones(
+                mergedLocal.pluginSettingTombstones, base.pluginSettingTombstones, peer.pluginSettingTombstones,
+                scope.pluginSettings, { existingSelfDelta?.pluginSettingTombstones.orEmpty() }, { it.key }, { it.time },
+            ),
             knownDevices = listOf(localDevice),
             dbEpoch = activeDbEpoch,
         ).reconciledCounts()

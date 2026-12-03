@@ -1,14 +1,14 @@
 # DeviceSync
 
-[CloudStream 3](https://github.com/recloudstream/cloudstream) extension (`minSdk` Android Framework / API 35 compile) for syncing **watch history, episode progress, marked-watched states, bookmarks, plugins, and repositories** across Android phones and Android TV via **GitHub private cloud** or **direct Local Wi-Fi**.
+[CloudStream 3](https://github.com/recloudstream/cloudstream) extension (`minSdk` Android Framework / API 35 compile) for syncing **watch history, episode progress, marked-watched states, bookmarks, plugins, plugin settings, and repositories** across Android phones and Android TV via **GitHub private cloud** or **direct Local Wi-Fi**.
 
 ## Install
 
-1. CloudStream **Settings â†’ Extensions â†’ Add repository**:
+1. CloudStream **Settings → Extensions → Add repository**:
    ```text
    https://raw.githubusercontent.com/errorcode26/DeviceSync/builds/repo.json
    ```
-2. Install **DeviceSync** and open its Settings icon (`âš™`).
+2. Install **DeviceSync** and open its Settings icon (`⚙`).
 
 ---
 
@@ -23,7 +23,7 @@
 
 ## Cloud Sync Architecture
 
-### Auth, Private Storage & Maintenance ([GitHubSync.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubSync.kt), [GitHubAuth.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubAuth.kt), [GitHubRepoStore.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubRepoStore.kt), [LocalTokenDrop.kt](DeviceSync/src/main/kotlin/com/devicesync/LocalTokenDrop.kt))
+### Auth, Private Storage & Maintenance ([GitHubSync.kt](src/main/kotlin/com/devicesync/GitHubSync.kt), [GitHubAuth.kt](src/main/kotlin/com/devicesync/GitHubAuth.kt), [GitHubRepoStore.kt](src/main/kotlin/com/devicesync/GitHubRepoStore.kt), [LocalTokenDrop.kt](src/main/kotlin/com/devicesync/LocalTokenDrop.kt))
 - **OAuth Device Flow** (`https://github.com/login/device/code` -> `access_token`) using public `BuildConfig.GITHUB_CLIENT_ID` (no `client_secret`, no backend server) or **Personal Access Token** (supports single-repo Fine-Grained PATs scoped only to `cloudstream-devicesync-data` via `PAT_FINE_GRAINED_URL`, as well as classic `repo` PATs validated via `X-OAuth-Scopes`).
 - **Phone-to-TV Wi-Fi Token Drop (`LocalTokenDropServer`):** When Personal Token is opened on Android TV, the TV serves an ephemeral LAN webpage (`http://<tv-ip>:<port>/<10-char-secret>#<144-char-pad>`) behind a QR code so phones can paste a saved token (or create a fine-grained/classic token) with zero TV remote typing. The `#fragment` never leaves the browser in HTTP `GET`; client JS XOR-masks the submitted PAT into `cipher=<hex>` on `POST`, and the socket shuts down automatically after `1` valid token, `10m` TTL, or `5` failed token attempts.
 - Auto-creates/verifies a **private** repo named `cloudstream-devicesync-data` on the user's own GitHub account (refuses public repos).
@@ -31,27 +31,28 @@
 - **Git commit history compaction:** Configurable cadence inside **Sync options** (`Off`, `15`, `30` default, `50`, `100` pushes) plus manual **Clean commits now** folds active deltas and rewrites the branch tip to a single orphan root commit (`parents: []`) while aborting safely if another device pushed concurrently.
 - **Cloud DB reset:** Manual **Reset Cloud DB** (with inline confirmation) replaces all remote data (`p_*/*`, `profile_*.ds1`) and commit history with a single clean `sync_reset.json` marker commit (with branch-head CAS guard), clears local sync ledgers/caches across all profiles, pauses auto-sync, aborts concurrent multi-profile uploads/retries, and blocks stale `dbEpoch == 0` ghost uploads via `sync_reset.json` + `SyncPayload.dbEpoch`.
 
-### Auto-Sync Cadence & Quota ([AutoSync.kt](DeviceSync/src/main/kotlin/com/devicesync/AutoSync.kt), [CloudNudge.kt](DeviceSync/src/main/kotlin/com/devicesync/CloudNudge.kt))
+### Auto-Sync Cadence & Quota ([AutoSync.kt](src/main/kotlin/com/devicesync/AutoSync.kt), [CloudNudge.kt](src/main/kotlin/com/devicesync/CloudNudge.kt))
 - **GitHub limits:** Authenticated user token gets `5,000 req/hr` primary (`0` cost on `304 Not Modified`), `900 pts/min` secondary (`GET = 1 pt`, `PUT = 5 pts`), `~80/min` & `~500/hr` writes.
 
 | Trigger | Timing | Mechanism |
 | :--- | :--- | :--- |
-| **Startup / Profile switch** | `600ms` | Priority pull; quiet top pill ([SyncStatusBanner.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncStatusBanner.kt)) only shown when changes sync or on error |
+| **Startup / Profile switch** | `600ms` | Priority pull; quiet top pill ([SyncStatusBanner.kt](src/main/kotlin/com/devicesync/SyncStatusBanner.kt)) only shown outside active video playback (never shows overlays or toasts over `Player` / PiP) |
 | **Same-LAN instant sync** | `~250ms` | 1-packet UDP broadcast nudge (`UDP 45873`, `3s` dedupe) sent after any push |
-| **Foreground idle keep-fresh** | `45s -> 300s` | Adaptive `ETag` `304` poll (`45s`, `90s`, `180s`, `300s`); paused during active video playback and when backgrounded |
+| **Foreground idle keep-fresh** | `12s -> 60s` | Adaptive `ETag` `304` poll (`12s`, `20s`, `40s`, `60s`; `0` primary quota on `304`); paused during active video playback and when backgrounded |
 | **Discrete edits** | `5s` debounce | `VIDEO_WATCH_STATE`, bookmarks, `RESULT_RESUME_WATCHING` delete, plugins/repos (`SharedPreferences` + events) |
 | **Playback scrobbling** | `10s` pause / `5m` max | `VIDEO_POS_DUR` slides a `10s` pause/stop detector (`800ms` on app background) with a `5m` checkpoint instead of mid-movie spam |
 
-- **Idle fast-path & `.cs3` SHA cache:** `SyncData.quickSignature()` checks counts/timestamps/plugin versions in memory, and [PluginRepoStore.cachedFileSha256](DeviceSync/src/main/kotlin/com/devicesync/PluginRepoStore.kt) caches `.cs3` SHA-256 digests by `(size, mtime)` to avoid repeated binary hashing.
-- **Rate-limit & conflict protection ([SyncHttp.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncHttp.kt)):** Honors `Retry-After` and `X-RateLimit-Reset` on `403`/`429` (`60s -> 300s -> 900s` backoff), skips background traffic until cooldown expires, and handles `409`/`422`/`404` write conflicts with fresh re-fetch + re-merge retries.
+- **Idle fast-path & `.cs3` SHA cache:** `SyncData.quickSignature()` checks counts/timestamps/plugin versions in memory, and [PluginRepoStore.cachedFileSha256](src/main/kotlin/com/devicesync/PluginRepoStore.kt) caches `.cs3` SHA-256 digests by `(size, mtime)` to avoid repeated binary hashing.
+- **Rate-limit & anti-spam circuit breakers ([SyncHttp.kt](src/main/kotlin/com/devicesync/SyncHttp.kt), [GitHubTrafficGovernor.kt](src/main/kotlin/com/devicesync/GitHubTrafficGovernor.kt)):** Enforces persistent sliding-window `api.github.com` hard caps (`12` bg req/min / `4` bg writes/min / `300` req/hr / `40` writes/hr, with extra interactive reserve headroom) before opening any socket, persists exponential failure backoff (`60s -> 300s -> 900s`) across app restarts, honors `Retry-After`/`X-RateLimit-Reset`/`X-Poll-Interval`, pauses polling pre-emptively when `X-RateLimit-Remaining <= 25`, adds randomized poll/wakeup jitter, and retries `409`/`422`/`404` write conflicts up to `3` times.
+- **Zero-reload list updates ([SyncData.kt](src/main/kotlin/com/devicesync/SyncData.kt)):** Fires only the CloudStream events needed for what actually changed (`bookmarksUpdatedEvent` -> `reloadStored()` for Continue Watching & Bookmarks + `reloadLibraryEvent` for Library, `afterPluginsLoadedEvent(false)`/`afterRepositoryLoadedEvent` only on plugin/repo edits — never `reloadHomeEvent(true)`).
 
 ---
 
-## Merge Rules, Profiles & Recovery ([SyncModels.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncModels.kt), [MergePlanner.kt](DeviceSync/src/main/kotlin/com/devicesync/MergePlanner.kt), [SyncClock.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncClock.kt), [SyncWire.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](DeviceSync/src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncEngine.kt))
+## Merge Rules, Profiles & Recovery ([SyncModels.kt](src/main/kotlin/com/devicesync/SyncModels.kt), [MergePlanner.kt](src/main/kotlin/com/devicesync/MergePlanner.kt), [SyncClock.kt](src/main/kotlin/com/devicesync/SyncClock.kt), [SyncWire.kt](src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](src/main/kotlin/com/devicesync/SyncEngine.kt))
 
 - **`DS1` Wire Protocol (`|`-escaped lines):**
   - Metadata (`device`, `new`, `account`, `accountIndex`, optional `epoch` after a Cloud DB reset, `hlc` physical:logical Hybrid Logical Clock, counts/timestamps)
-  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (user repo URLs + timestamp; prebuilt CloudStream repos excluded), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|` (180-day tombstones actively swept on snapshot; re-checked inside `commitMerge`/`commitLocalSnapshot` so mid-sync deletions still emit tombstones instead of bouncing back), `D|` (device heartbeat list, 90-day TTL, max 20; `hlc` & device heartbeat timestamps ignored in `contentDigest()` so polls never spam `PUT`s).
+  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (user repo URLs + timestamp; prebuilt CloudStream repos excluded), `PS|` (extension settings across [PluginSettingsStore.kt](src/main/kotlin/com/devicesync/PluginSettingsStore.kt), excluding core data, OAuth tokens, foreign profiles, DeviceSync prefs, caches, and >16KB blobs), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|`/`TPS|` (180-day tombstones actively swept on snapshot; re-checked inside `commitMerge`/`commitLocalSnapshot` so mid-sync deletions still emit tombstones instead of bouncing back), `D|` (device heartbeat list, 90-day TTL, max 20; `hlc` & device heartbeat timestamps ignored in `contentDigest()` so polls never spam `PUT`s).
 - **Calibrated UTC & Hybrid Logical Clock (`SyncClock`):**
   - Passively calibrates UTC from GitHub HTTP `Date` headers (filtering `Age > 0` proxies and RTT spikes `> 3s`, anchored to monotonic `SystemClock.elapsedRealtime()`) with emergency UDP/123 SNTP (`time.google.com`, zero secrets sent) only when TLS fails on `1970`-boot TVs.
   - Shifts/rescues skewed device writes (`> 5s` skew or pre-2020 broken RTC timestamps), clamps rogue future timestamps at `calibratedUtc + 2m`, breaks identical-millisecond ties deterministically by `deviceId`/`deviceName`, un-poisons future HLC floors on calibration, and retires pre-offline relics older than `175d` (`injectZombieRelicTombstones`) before CloudStream's `180d` tombstone GC window.
@@ -65,6 +66,8 @@
   - Corrupt `.ds1` files trigger `SyncWire.decodeLenient` + `backup_wire_<idx>` salvage + merge + clean rewrite (`reconciledCounts()`).
   - Pre-merge rollback snapshot (`backup_wire_<idx>`) protects local state if an apply throws.
   - Per-row `runCatching` + `readBookmarkedDataSafe()` key-by-key fallback prevents one corrupt JSON key from dropping bookmarks or emitting false deletion tombstones (`historyIdsOrNull()` / `bookmarkIdsOrNull()`).
+  - Duplicate & corrupt `.cs3` auto-repair: validates ZIP structure, `manifest.json`, and `classes.dex` magic bytes (`isValidCs3File`), cleans duplicate/0-byte/truncated/HTML-404 `.cs3` files and duplicate repo URLs (`deduplicateRepositories`), and repairs/reinstalls broken plugins cleanly.
+  - Full payload & local list deduplication across history, bookmarks, case-insensitive plugins, canonical repos, and settings.
 
 ---
 
@@ -73,7 +76,7 @@
 - **Zero backend servers, analytics, or IP/region telemetry.**
 - Cloud requests go strictly over TLS-verified HTTPS (`SSLSocketFactory` + hostname verification, even for `PATCH`) to `github.com` / `api.github.com` (`User-Agent: DeviceSync-CloudStream`) and CloudStream plugin repositories when installing plugins.
 - Stored device metadata is limited to `Build.MODEL` (or custom label in **Sync options**) and a permanent `h-` 10-hex SHA-256 hardware fingerprint (`ANDROID_ID` / MAC fallback) stored outside auth prefs (survives sign-out/reinstall and auto-prunes legacy duplicate ghosts).
-- **LAN Sync hardening ([SyncServer.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncServer.kt), [SyncSession.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncSession.kt), [SyncProtocol.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncProtocol.kt), [LanDiscovery.kt](DeviceSync/src/main/kotlin/com/devicesync/LanDiscovery.kt)):**
+- **LAN Sync hardening ([SyncServer.kt](src/main/kotlin/com/devicesync/SyncServer.kt), [SyncSession.kt](src/main/kotlin/com/devicesync/SyncSession.kt), [SyncProtocol.kt](src/main/kotlin/com/devicesync/SyncProtocol.kt), [LanDiscovery.kt](src/main/kotlin/com/devicesync/LanDiscovery.kt)):**
   - `6`-digit `SecureRandom` pairing PIN (`100000..999999`, `120s` TTL, `3`-attempt per-IP lockout) and `256`-bit `SecureRandom` session token (`15m` TTL) compared with `constantTimeEquals`.
   - Bearer tokens use `Authorization: Bearer ...` headers for sync RPCs, are pinned to the paired peer's IP (`pairedRemoteIp`), enforce a `10`-attempt wrong-token lockout, and restrict `/sync/staged` to loopback (`127.0.0.1`).
   - Both LAN HTTP servers reject non-local/WAN clients via `isLocalClientAddress` (loopback, link-local, RFC1918 site-local, IPv6 ULA `fc00::/7`) and bound header reads via `readHttpHeaders` (`64` lines / `8,192` bytes max per line).
@@ -83,10 +86,10 @@
 
 ---
 
-## UI & Compatibility Notes ([SyncScreen.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncScreen.kt), [SyncComponents.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncComponents.kt))
+## UI & Compatibility Notes ([SyncScreen.kt](src/main/kotlin/com/devicesync/SyncScreen.kt), [SyncComponents.kt](src/main/kotlin/com/devicesync/SyncComponents.kt))
 
 - **Compose ABI (`compileOnly` `1.7.6` -> CloudStream `1.11.x`):** Pure `foundation` / `BasicText` / fractional widths (avoids Material3 and `Modifier.weight` signature drift).
-- **Mobile + Android TV:** Adaptive layout (`detectWideOrTv`) switches between Phone (`MobileHeaderBar` + `DockedBottomNav`) and TV / â‰¥700dp widescreens (`TvSideNavRail` + two-column D-pad grids), with `THIS DEVICE` inline rename + active `PROFILE` tiles, clean `ConnectedDevicesCard` rows, D-pad focus rings (`onFocusChanged`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding.
+- **Mobile + Android TV:** Adaptive layout (`detectWideOrTv`) switches between Phone (`MobileHeaderBar` + `DockedBottomNav`) and TV / ≥700dp widescreens (`TvSideNavRail` + two-column D-pad grids), with `THIS DEVICE` inline rename + active `PROFILE` tiles, clean `ConnectedDevicesCard` rows, D-pad focus rings (`onFocusChanged`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding.
 
 ---
 
@@ -102,17 +105,17 @@ DEVICESYNC_GITHUB_CLIENT_ID=your_oauth_client_id
 
 ### Commands
 ```bash
-# Unit tests (99 JVM tests: LocalTokenDropTest, SyncClockTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
+# Unit tests (107 JVM tests: LocalTokenDropTest, PluginSettingsAndRepairTest, SyncClockTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
 ./gradlew :DeviceSync:testDebugUnitTest --no-daemon
 
 # Build plugin (.cs3) & generate plugins.json
 ./gradlew :DeviceSync:make makePluginsJson --no-daemon
 
-# Host locally over Wi-Fi for testing (bump version in DeviceSync/build.gradle.kts first)
+# Host locally over Wi-Fi for testing (bump version in build.gradle.kts first)
 python scripts/serve_cs3.py --port 8080
 ```
 *(Use `.\gradlew.bat` on Windows PowerShell.)*
 
 ## License
 
-[GNU General Public License v3.0](LICENSE)
+[GNU General Public License v3.0](../LICENSE)

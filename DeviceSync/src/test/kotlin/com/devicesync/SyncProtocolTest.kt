@@ -1,5 +1,6 @@
 package com.devicesync
 
+import android.content.SharedPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -195,5 +196,167 @@ class SyncProtocolTest {
         val withCode = LanDiscovery.formatBeaconReply(beacon, includeMetadata = true)
         assertTrue(withCode.contains("PrivateProfile"))
         assertTrue(withCode.contains("|42|19|"))
+    }
+
+    @Test
+    fun `proactive rate-limit headers pause polling before hitting zero quota`() {
+        val nowMs = 1_796_000_000_000L
+        val healthy = SyncHttp.buildHttpResult(
+            code = 304,
+            text = null,
+            etag = "\"abc\"",
+            retryAfterHeader = null,
+            remainingHeader = "4980",
+            resetHeader = "${(nowMs / 1_000L) + 1_800L}",
+            pollIntervalHeader = null,
+            oauthScopes = null,
+            nowMs = nowMs,
+        )
+        assertEquals(4980, healthy.rateLimitRemaining)
+        assertEquals(0L, healthy.pollIntervalMs)
+        assertNull(GitHubRepoStore.computeRateLimitCooldownUntilMs(healthy, nowMs))
+
+        val pollHint = SyncHttp.buildHttpResult(
+            code = 304,
+            text = null,
+            etag = "\"abc\"",
+            retryAfterHeader = null,
+            remainingHeader = "4980",
+            resetHeader = "${(nowMs / 1_000L) + 1_800L}",
+            pollIntervalHeader = "60",
+            oauthScopes = null,
+            nowMs = nowMs,
+        )
+        assertEquals(60_000L, pollHint.pollIntervalMs)
+        assertEquals(nowMs + 60_000L, GitHubRepoStore.computeRateLimitCooldownUntilMs(pollHint, nowMs))
+
+        val lowRemaining = SyncHttp.buildHttpResult(
+            code = 200,
+            text = "{}",
+            etag = null,
+            retryAfterHeader = null,
+            remainingHeader = "10",
+            resetHeader = "${(nowMs / 1_000L) + 900L}",
+            pollIntervalHeader = null,
+            oauthScopes = null,
+            nowMs = nowMs,
+        )
+        assertEquals(nowMs + 900_000L, GitHubRepoStore.computeRateLimitCooldownUntilMs(lowRemaining, nowMs))
+
+        val throttled = SyncHttp.buildHttpResult(
+            code = 429,
+            text = null,
+            etag = null,
+            retryAfterHeader = "45",
+            remainingHeader = "0",
+            resetHeader = "${(nowMs / 1_000L) + 900L}",
+            pollIntervalHeader = null,
+            oauthScopes = null,
+            nowMs = nowMs,
+        )
+        assertEquals(45_000L, throttled.retryAfterMs)
+        assertEquals(nowMs + 45_000L, GitHubRepoStore.computeRateLimitCooldownUntilMs(throttled, nowMs))
+    }
+
+    @Test
+    fun `GitHubTrafficGovernor hard-caps background reads and writes and blocks SyncHttp without sockets`() {
+        val prefs = MemoryPrefs()
+        var now = 1_796_000_000_000L
+        val apiUrl = "https://api.github.com/repos/user/cloudstream-devicesync-data/contents/p_0"
+
+        // Fill background read budget (12/min), then verify #13 is blocked locally.
+        repeat(GitHubTrafficGovernor.BG_REQUESTS_PER_MIN) { i ->
+            assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = true, nowMs = now + i * 10L))
+        }
+        val bgBlockedWait = GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = true, nowMs = now + 1_000L)
+        assertTrue(bgBlockedWait >= 5_000L)
+
+        // Manual foreground clicks still have reserved headroom above the background cap up to TOTAL_REQUESTS_PER_MIN.
+        val headroom = GitHubTrafficGovernor.TOTAL_REQUESTS_PER_MIN - GitHubTrafficGovernor.BG_REQUESTS_PER_MIN
+        repeat(headroom) { i ->
+            assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = false, nowMs = now + 1_100L + i))
+        }
+        assertTrue(GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = prefs, isBackground = false, nowMs = now + 1_500L) > 0L)
+
+        // Local LAN/device sync URLs are never throttled by the GitHub governor.
+        assertEquals(0L, GitHubTrafficGovernor.tryAcquire("http://192.168.1.50:45871/ping", "GET", prefs = prefs, isBackground = true, nowMs = now + 1_500L))
+
+        // After 1 minute rolls over, test write budget cap separately.
+        now += 61_000L
+        repeat(GitHubTrafficGovernor.BG_WRITES_PER_MIN) { i ->
+            assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "PUT", prefs = prefs, isBackground = true, nowMs = now + i * 10L))
+        }
+        assertTrue(GitHubTrafficGovernor.tryAcquire(apiUrl, "PATCH", prefs = prefs, isBackground = true, nowMs = now + 200L) > 0L)
+
+        // Verify SyncHttp.apiRequest rejects over-cap api.github.com calls synchronously without opening a socket.
+        GitHubTrafficGovernor.clearInMemoryForTest()
+        try {
+            GitHubTrafficGovernor.withTrafficScope(isBackground = true) {
+                repeat(GitHubTrafficGovernor.BG_REQUESTS_PER_MIN) {
+                    assertEquals(0L, GitHubTrafficGovernor.tryAcquire(apiUrl, "GET", prefs = null))
+                }
+                val blocked = SyncHttp.apiRequest(apiUrl, "GET")
+                assertEquals(429, blocked.code)
+                assertTrue(blocked.retryAfterMs >= 5_000L)
+                assertTrue(blocked.error!!.contains("anti-spam guard"))
+            }
+        } finally {
+            GitHubTrafficGovernor.clearInMemoryForTest()
+        }
+    }
+
+    @Test
+    fun `GitHubTrafficGovernor persists exponential failure backoff across restarts`() {
+        val prefs = MemoryPrefs()
+        val t0 = 1_796_000_000_000L
+
+        assertEquals(1, GitHubTrafficGovernor.recordBackgroundFailure(prefs, nowMs = t0))
+        assertEquals(60_000L, GitHubTrafficGovernor.currentBackoffStepMs(prefs))
+        assertEquals(60_000L, GitHubTrafficGovernor.backgroundBackoffRemainingMs(prefs, nowMs = t0))
+
+        assertEquals(2, GitHubTrafficGovernor.recordBackgroundFailure(prefs, nowMs = t0 + 60_000L))
+        assertEquals(300_000L, GitHubTrafficGovernor.currentBackoffStepMs(prefs))
+        assertEquals(300_000L, GitHubTrafficGovernor.backgroundBackoffRemainingMs(prefs, nowMs = t0 + 60_000L))
+
+        assertEquals(3, GitHubTrafficGovernor.recordBackgroundFailure(prefs, nowMs = t0 + 360_000L))
+        assertEquals(900_000L, GitHubTrafficGovernor.currentBackoffStepMs(prefs))
+
+        GitHubTrafficGovernor.recordBackgroundSuccess(prefs)
+        assertEquals(0, GitHubTrafficGovernor.failureCount(prefs))
+        assertEquals(0L, GitHubTrafficGovernor.backgroundBackoffRemainingMs(prefs, nowMs = t0 + 360_000L))
+    }
+
+    private class MemoryPrefs : SharedPreferences {
+        private val map = linkedMapOf<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
+        override fun getString(key: String?, defValue: String?): String? = map[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = map[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = map[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = map[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = map[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val ops = mutableListOf<() -> Unit>()
+            private var wipe = false
+            override fun putString(key: String?, value: String?) = apply { if (key != null) ops += { if (value == null) map.remove(key) else map[key] = value } }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) ops += { if (values == null) map.remove(key) else map[key] = values.toSet() } }
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) ops += { map[key] = value } }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) ops += { map[key] = value } }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) ops += { map[key] = value } }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) ops += { map[key] = value } }
+            override fun remove(key: String?) = apply { if (key != null) ops += { map.remove(key) } }
+            override fun clear() = apply { wipe = true; ops.clear() }
+            override fun commit(): Boolean {
+                if (wipe) map.clear()
+                ops.forEach { it() }
+                return true
+            }
+            override fun apply() { commit() }
+        }
     }
 }

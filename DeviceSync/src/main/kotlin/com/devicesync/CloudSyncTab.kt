@@ -494,6 +494,7 @@ private fun CloudDevicesAndOptions(
             scope = state.scope,
             enabled = !state.anySyncing,
             onPlugins = controller::setPlugins,
+            onPluginSettings = controller::setPluginSettings,
             onHistory = controller::setHistory,
             onBookmarks = controller::setBookmarks,
         )
@@ -638,12 +639,13 @@ private fun TwoPaneSection(
 internal fun scopeSummary(scope: SyncScope): String {
     val parts = buildList {
         if (scope.plugins) add("Plugins")
+        if (scope.pluginSettings) add("Settings")
         if (scope.history) add("History")
         if (scope.bookmarks) add("Bookmarks")
     }
     return when {
         parts.isEmpty() -> "Nothing selected"
-        parts.size == 3 -> "All categories"
+        parts.size == 4 -> "All categories"
         else -> parts.joinToString(", ")
     }
 }

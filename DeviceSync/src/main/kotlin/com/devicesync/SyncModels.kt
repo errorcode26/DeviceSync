@@ -52,6 +52,13 @@ data class Tombstone(val id: Int, val time: Long)
 
 data class KeyTombstone(val key: String, val time: Long)
 
+data class PluginSettingRecord(
+    val key: String,
+    val valueType: String,
+    val value: String,
+    val updatedAt: Long,
+)
+
 data class WatchedEpisodeRecord(val id: Int, val updatedAt: Long)
 
 data class EpisodeProgressRecord(
@@ -159,23 +166,30 @@ data class SyncScope(
     val plugins: Boolean,
     val history: Boolean,
     val bookmarks: Boolean,
+    val pluginSettings: Boolean = plugins,
 ) {
-    val any: Boolean get() = plugins || history || bookmarks
+    val any: Boolean get() = plugins || history || bookmarks || pluginSettings
 
     fun asQuery(): String = buildString {
         append("plugins=").append(if (plugins) 1 else 0)
         append("&history=").append(if (history) 1 else 0)
         append("&bookmarks=").append(if (bookmarks) 1 else 0)
+        append("&pluginSettings=").append(if (pluginSettings) 1 else 0)
     }
 
     companion object {
-        val ALL = SyncScope(plugins = true, history = true, bookmarks = true)
+        val ALL = SyncScope(plugins = true, history = true, bookmarks = true, pluginSettings = true)
 
-        fun fromQuery(value: (String) -> String?): SyncScope = SyncScope(
-            plugins = value("plugins") == "1",
-            history = value("history") == "1",
-            bookmarks = value("bookmarks") == "1",
-        )
+        fun fromQuery(value: (String) -> String?): SyncScope {
+            val plugins = value("plugins") == "1"
+            val pluginSettings = value("pluginSettings")?.let { it == "1" } ?: plugins
+            return SyncScope(
+                plugins = plugins,
+                history = value("history") == "1",
+                bookmarks = value("bookmarks") == "1",
+                pluginSettings = pluginSettings,
+            )
+        }
     }
 }
 
@@ -414,6 +428,8 @@ data class SyncPayload(
     val pluginTombstones: List<KeyTombstone> = emptyList(),
     val repoTombstones: List<KeyTombstone> = emptyList(),
     val repoUpdatedAt: Map<String, Long> = emptyMap(),
+    val pluginSettings: List<PluginSettingRecord> = emptyList(),
+    val pluginSettingTombstones: List<KeyTombstone> = emptyList(),
     val dbEpoch: Long = 0L,
     val hlcTime: Long = 0L,
     val hlcLogical: Int = 0,
@@ -438,17 +454,106 @@ data class SyncPayload(
         )
     }
 
-    /** Repairs drift between header counts/timestamps and actual row lists. */
-    fun reconciledCounts(): SyncPayload = copy(
-        isNewDevice = history.isEmpty() && bookmarks.isEmpty() && plugins.isEmpty() &&
-            watchedEpisodes.isEmpty() && episodeProgress.isEmpty(),
-        historyCount = history.size,
-        bookmarkCount = bookmarks.size,
-        watchedCount = maxOf(watchedCount, watchedEpisodes.size),
-        newestHistoryTime = maxOf(newestHistoryTime, history.maxOfOrNull { it.updateTime } ?: 0L),
-        newestBookmarkTime = maxOf(newestBookmarkTime, bookmarks.maxOfOrNull { it.bookmarkedTime } ?: 0L),
-        warnings = emptyList(),
-    )
+    /** Deduplicates rows & repairs drift between header counts/timestamps and actual row lists. */
+    fun reconciledCounts(): SyncPayload {
+        val dedupHistory = linkedMapOf<Int, HistoryRecord>()
+        history.forEach { row ->
+            val cur = dedupHistory[row.parentId]
+            if (cur == null || row.updateTime > cur.updateTime ||
+                (row.updateTime == cur.updateTime && row.position > cur.position)
+            ) {
+                dedupHistory[row.parentId] = row
+            }
+        }
+        val dedupBookmarks = linkedMapOf<Int, BookmarkRecord>()
+        bookmarks.forEach { row ->
+            val cur = dedupBookmarks[row.id]
+            if (cur == null || row.bookmarkedTime > cur.bookmarkedTime ||
+                (row.bookmarkedTime == cur.bookmarkedTime && row.latestUpdatedTime > cur.latestUpdatedTime)
+            ) {
+                dedupBookmarks[row.id] = row
+            }
+        }
+        val dedupWatched = linkedMapOf<Int, WatchedEpisodeRecord>()
+        watchedEpisodes.forEach { row ->
+            val cur = dedupWatched[row.id]
+            if (cur == null || row.updatedAt > cur.updatedAt) dedupWatched[row.id] = row
+        }
+        val dedupProgress = linkedMapOf<Int, EpisodeProgressRecord>()
+        episodeProgress.forEach { row ->
+            val cur = dedupProgress[row.episodeId]
+            val ratio = row.position.toDouble() / row.duration.coerceAtLeast(1L)
+            val curRatio = cur?.let { it.position.toDouble() / it.duration.coerceAtLeast(1L) } ?: -1.0
+            if (cur == null || ratio > curRatio) dedupProgress[row.episodeId] = row
+        }
+        val dedupPlugins = linkedMapOf<String, PluginRecord>()
+        plugins.forEach { row ->
+            val key = row.internalName.trim().lowercase()
+            if (key.isEmpty()) return@forEach
+            val cur = dedupPlugins[key]
+            if (cur == null || row.version > cur.version ||
+                (row.version == cur.version && row.updatedAt > cur.updatedAt)
+            ) {
+                dedupPlugins[key] = row
+            }
+        }
+        val dedupReposByCanon = linkedMapOf<String, String>()
+        repos.forEach { url ->
+            val canon = MergePlanner.canonicalRepoUrl(url)
+            if (canon.isNotBlank()) dedupReposByCanon.putIfAbsent(canon, url.trim())
+        }
+        val dedupSettings = linkedMapOf<String, PluginSettingRecord>()
+        pluginSettings.forEach { row ->
+            val cur = dedupSettings[row.key]
+            if (cur == null || row.updatedAt > cur.updatedAt) dedupSettings[row.key] = row
+        }
+
+        fun maxIntTombs(list: List<Tombstone>): List<Tombstone> =
+            list.groupBy { it.id }.map { (id, group) -> Tombstone(id, group.maxOf { it.time }) }
+
+        fun maxKeyTombs(list: List<KeyTombstone>, canon: (String) -> String = { it }): List<KeyTombstone> {
+            val out = linkedMapOf<String, KeyTombstone>()
+            list.forEach { t ->
+                val k = canon(t.key)
+                if (k.isBlank()) return@forEach
+                val cur = out[k]
+                if (cur == null || t.time > cur.time) out[k] = t
+            }
+            return out.values.toList()
+        }
+
+        val cleanHistory = dedupHistory.values.toList()
+        val cleanBookmarks = dedupBookmarks.values.toList()
+        val cleanWatched = dedupWatched.values.toList()
+        val cleanProgress = dedupProgress.values.toList()
+        val cleanPlugins = dedupPlugins.values.toList()
+        val cleanRepos = dedupReposByCanon.values.toList()
+        val cleanSettings = dedupSettings.values.toList()
+
+        return copy(
+            isNewDevice = cleanHistory.isEmpty() && cleanBookmarks.isEmpty() && cleanPlugins.isEmpty() &&
+                cleanWatched.isEmpty() && cleanProgress.isEmpty() && cleanSettings.isEmpty(),
+            historyCount = cleanHistory.size,
+            bookmarkCount = cleanBookmarks.size,
+            watchedCount = maxOf(watchedCount, cleanWatched.size),
+            newestHistoryTime = maxOf(newestHistoryTime, cleanHistory.maxOfOrNull { it.updateTime } ?: 0L),
+            newestBookmarkTime = maxOf(newestBookmarkTime, cleanBookmarks.maxOfOrNull { it.bookmarkedTime } ?: 0L),
+            history = cleanHistory,
+            bookmarks = cleanBookmarks,
+            plugins = cleanPlugins,
+            repos = cleanRepos,
+            watchedEpisodes = cleanWatched,
+            episodeProgress = cleanProgress,
+            historyTombstones = maxIntTombs(historyTombstones),
+            bookmarkTombstones = maxIntTombs(bookmarkTombstones),
+            watchedTombstones = maxIntTombs(watchedTombstones),
+            pluginTombstones = maxKeyTombs(pluginTombstones) { it.trim().lowercase() },
+            repoTombstones = maxKeyTombs(repoTombstones, MergePlanner::canonicalRepoUrl),
+            pluginSettings = cleanSettings,
+            pluginSettingTombstones = maxKeyTombs(pluginSettingTombstones),
+            warnings = emptyList(),
+        )
+    }
 
     /** Keeps only the sections the user asked to sync. */
     fun filtered(scope: SyncScope): SyncPayload = copy(
@@ -464,6 +569,8 @@ data class SyncPayload(
         pluginTombstones = if (scope.plugins) pluginTombstones else emptyList(),
         repoTombstones = if (scope.plugins) repoTombstones else emptyList(),
         repoUpdatedAt = if (scope.plugins) repoUpdatedAt else emptyMap(),
+        pluginSettings = if (scope.pluginSettings) pluginSettings else emptyList(),
+        pluginSettingTombstones = if (scope.pluginSettings) pluginSettingTombstones else emptyList(),
     )
 }
 
@@ -488,6 +595,9 @@ data class SyncResult(
     val progressUpdated: Int = 0,
     val pluginsDeleted: Int = 0,
     val reposDeleted: Int = 0,
+    val settingsUpdated: Int = 0,
+    val settingsDeleted: Int = 0,
+    val pluginsRepaired: Int = 0,
     val pushed: Boolean = false,
     val resetDetected: Boolean = false,
 ) {
@@ -495,7 +605,8 @@ data class SyncResult(
         get() = historyAdded + historyUpdated + historyDeleted +
             bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
             pluginsInstalled + pluginsDeleted + reposAdded + reposDeleted +
-            watchedAdded + watchedDeleted + progressUpdated
+            watchedAdded + watchedDeleted + progressUpdated +
+            settingsUpdated + settingsDeleted + pluginsRepaired
 
     fun shortBannerText(): String {
         if (!ok) return "Sync paused · Check DeviceSync"
@@ -506,10 +617,12 @@ data class SyncResult(
             if (bmk > 0) add("$bmk bookmark${if (bmk == 1) "" else "s"}")
             val wat = watchedAdded + watchedDeleted
             if (wat > 0) add("$wat watched")
-            val plug = pluginsInstalled + pluginsDeleted
+            val plug = pluginsInstalled + pluginsDeleted + pluginsRepaired
             if (plug > 0) add("$plug plugin${if (plug == 1) "" else "s"}")
             val rep = reposAdded + reposDeleted
             if (rep > 0 && plug == 0) add("$rep repo${if (rep == 1) "" else "s"}")
+            val sett = settingsUpdated + settingsDeleted
+            if (sett > 0) add("$sett setting${if (sett == 1) "" else "s"}")
         }
         return if (parts.isEmpty()) {
             if (pushed) "Synced to cloud" else "Cloud in sync"
@@ -547,10 +660,13 @@ data class SyncResult(
         }
 
         if (pluginsInstalled > 0) lines += "Plugins installed: $pluginsInstalled"
+        if (pluginsRepaired > 0) lines += "Plugins repaired: $pluginsRepaired"
         if (pluginsDeleted > 0) lines += "Plugins removed: $pluginsDeleted"
         if (pluginsSent > 0) lines += "Plugins sent: $pluginsSent"
         if (reposAdded > 0) lines += "Repositories added: $reposAdded"
         if (reposDeleted > 0) lines += "Repositories removed: $reposDeleted"
+        if (settingsUpdated > 0) lines += "Plugin settings updated: $settingsUpdated"
+        if (settingsDeleted > 0) lines += "Plugin settings cleared: $settingsDeleted"
 
         if (!message.isNullOrBlank()) {
             lines.add(0, message)

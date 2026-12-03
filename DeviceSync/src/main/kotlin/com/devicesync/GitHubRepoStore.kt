@@ -147,10 +147,9 @@ internal object GitHubRepoStore {
             timeoutMs = 12_000,
         )
 
-        if (res.code == 403 || res.code == 429) recordRateLimit(context, res)
+        observeRateLimitHeaders(context, res)
 
         if (res.code == 304) {
-            clearRateLimit(context)
             val cachedWire = prefs.getString("cached_wire_$accountIndex", null)
             val cachedSha = prefs.getString("cached_sha_$accountIndex", null)
             val cachedPayload = cachedWire?.let { SyncWire.decode(it) }
@@ -170,14 +169,12 @@ internal object GitHubRepoStore {
         }
 
         if (res.code == 404) {
-            clearRateLimit(context)
             return Result.success(GitHubSync.RemoteSnapshot(payload = null, sha = null, etag = null, rawWire = null))
         }
 
         if (!res.ok || res.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(res, "Could not fetch cloud data (${res.code})")))
         }
-        clearRateLimit(context)
 
         val json = GitHubJson.parseObject(res.body)
             ?: return Result.failure(IllegalStateException("Malformed GitHub response"))
@@ -243,20 +240,17 @@ internal object GitHubRepoStore {
             headers = headers,
             timeoutMs = 12_000,
         )
-        if (dirRes.code == 403 || dirRes.code == 429) recordRateLimit(context, dirRes)
+        observeRateLimitHeaders(context, dirRes)
 
         if (dirRes.code == 304) {
-            clearRateLimit(context)
             return readCachedDeviceStore(context, prefs, token, repoFullName, accountIndex, selfDeviceId, selfFile, apiBaseUrl)
         }
         if (dirRes.code == 404) {
-            clearRateLimit(context)
             return fetchLegacyStoreFallback(context, token, repoFullName, accountIndex, apiBaseUrl)
         }
         if (!dirRes.ok || dirRes.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(dirRes, "Could not fetch cloud store (${dirRes.code})")))
         }
-        clearRateLimit(context)
 
         val liveFiles = parseDirFiles(dirRes.body)
             ?: return Result.failure(IllegalStateException("Malformed GitHub directory response"))
@@ -528,8 +522,8 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
+        observeRateLimitHeaders(context, res)
         if (!res.ok) {
-            if (res.code == 403 || res.code == 429) recordRateLimit(context, res)
             if (res.code == 404) {
                 return Result.failure(NotFoundPushException(GitHubAuth.githubError(res, "Repository not ready (404)")))
             }
@@ -538,7 +532,6 @@ internal object GitHubRepoStore {
             }
             return Result.failure(IllegalStateException(GitHubAuth.githubError(res, "GitHub upload failed (${res.code})")))
         }
-        clearRateLimit(context)
         val json = res.body?.let { GitHubJson.parseObject(it) }
         val newSha = GitHubJson.str(GitHubJson.obj(json, "content"), "sha")
         val commitSha = GitHubJson.str(GitHubJson.obj(json, "commit"), "sha")
@@ -597,11 +590,10 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
+        observeRateLimitHeaders(context, treeRes)
         if (!treeRes.ok || treeRes.body == null) {
-            if (treeRes.code == 403 || treeRes.code == 429) recordRateLimit(context, treeRes)
             return Result.failure(IllegalStateException(GitHubAuth.githubError(treeRes, "Could not update cloud tree (${treeRes.code})")))
         }
-        clearRateLimit(context)
         val treeJson = GitHubJson.parseObject(treeRes.body)
         val newTreeSha = GitHubJson.str(treeJson, "sha")?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("Missing new tree SHA"))
@@ -741,15 +733,13 @@ internal object GitHubRepoStore {
         apiBaseUrl: String = "https://api.github.com",
     ): Result<ResetSentinel?> {
         val res = GitHubAuth.apiGet("$apiBaseUrl/repos/$repoFullName/contents/${GitHubAuth.RESET_SENTINEL_PATH}", token)
-        if (res.code == 403 || res.code == 429) recordRateLimit(context, res)
+        observeRateLimitHeaders(context, res)
         if (res.code == 404) {
-            clearRateLimit(context)
             return Result.success(null)
         }
         if (!res.ok || res.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(res, "Could not check reset marker (${res.code})")))
         }
-        clearRateLimit(context)
         val raw = decodeContentUtf8(GitHubJson.parseObject(res.body)) ?: return Result.success(null)
         val sentinel = GitHubJson.parseObject(raw) ?: return Result.success(null)
         val resetAt = GitHubJson.long(sentinel, "resetAt") ?: 0L
@@ -798,11 +788,10 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
+        observeRateLimitHeaders(context, treeRes)
         if (!treeRes.ok || treeRes.body == null) {
-            if (treeRes.code == 403 || treeRes.code == 429) recordRateLimit(context, treeRes)
             return Result.failure(IllegalStateException(GitHubAuth.githubError(treeRes, "Could not build empty cloud tree (${treeRes.code})")))
         }
-        clearRateLimit(context)
         val newTreeSha = GitHubJson.str(GitHubJson.parseObject(treeRes.body), "sha")
             ?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("Missing tree SHA while resetting cloud store"))
@@ -841,11 +830,10 @@ internal object GitHubRepoStore {
         fallbackError: String,
     ): Result<HttpResult> {
         val res = GitHubAuth.apiGet(url, token)
-        if (res.code == 403 || res.code == 429) recordRateLimit(context, res)
+        observeRateLimitHeaders(context, res)
         if (!res.ok || res.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(res, "$fallbackError (${res.code})")))
         }
-        clearRateLimit(context)
         return Result.success(res)
     }
 
@@ -917,11 +905,10 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
+        observeRateLimitHeaders(context, commitRes)
         if (!commitRes.ok || commitRes.body == null) {
-            if (commitRes.code == 403 || commitRes.code == 429) recordRateLimit(context, commitRes)
             return Result.failure(IllegalStateException(GitHubAuth.githubError(commitRes, "Could not create commit (${commitRes.code})")))
         }
-        clearRateLimit(context)
         val newCommitSha = GitHubJson.str(GitHubJson.parseObject(commitRes.body), "sha")
             ?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("Missing new commit SHA from GitHub"))
@@ -945,11 +932,10 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
+        observeRateLimitHeaders(context, patchRes)
         if (!patchRes.ok) {
-            if (patchRes.code == 403 || patchRes.code == 429) recordRateLimit(context, patchRes)
             return Result.failure(IllegalStateException(GitHubAuth.githubError(patchRes, "Could not move branch $branch (${patchRes.code})")))
         }
-        clearRateLimit(context)
         GitHubAuth.prefs(context).edit().putString(GitHubAuth.KEY_LAST_COMMIT_SHA, newCommitSha).apply()
         return Result.success(newCommitSha)
     }
@@ -995,16 +981,34 @@ internal object GitHubRepoStore {
         editor.apply()
     }
 
-    private fun recordRateLimit(context: Context, res: HttpResult) {
-        val delayMs = if (res.retryAfterMs > 0L) res.retryAfterMs else 60_000L
-        val until = SyncClock.nowUtcMs() + delayMs
-        GitHubAuth.prefs(context).edit().putLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, until).apply()
+    internal fun computeRateLimitCooldownUntilMs(res: HttpResult, nowMs: Long): Long? {
+        if (res.code == 403 || res.code == 429) {
+            val delayMs = if (res.retryAfterMs > 0L) res.retryAfterMs else 60_000L
+            return nowMs + delayMs
+        }
+        if (res.rateLimitRemaining in 0..25) {
+            val resetWait = (res.rateLimitResetMs - nowMs).coerceIn(30_000L, 3_600_000L)
+            return nowMs + if (res.rateLimitResetMs > nowMs) resetWait else 120_000L
+        }
+        if (res.pollIntervalMs > 0L) {
+            return nowMs + res.pollIntervalMs.coerceAtMost(300_000L)
+        }
+        return null
     }
 
-    private fun clearRateLimit(context: Context) {
+    private fun observeRateLimitHeaders(context: Context, res: HttpResult) {
+        if (res.code == 0) return
+        val now = SyncClock.nowUtcMs()
+        val cooldownUntil = computeRateLimitCooldownUntilMs(res, now)
         val store = GitHubAuth.prefs(context)
-        if (store.getLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, 0L) != 0L) {
-            store.edit().remove(GitHubAuth.KEY_RATE_LIMIT_UNTIL).apply()
+        if (cooldownUntil != null) {
+            val prev = store.getLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, 0L)
+            val next = maxOf(prev, cooldownUntil)
+            store.edit().putLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, next).apply()
+        } else if (res.code in 200..299 || res.code == 304 || res.code == 404) {
+            if (store.getLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, 0L) != 0L) {
+                store.edit().remove(GitHubAuth.KEY_RATE_LIMIT_UNTIL).apply()
+            }
         }
     }
 

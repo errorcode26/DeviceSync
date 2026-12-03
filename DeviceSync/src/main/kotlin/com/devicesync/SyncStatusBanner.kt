@@ -14,18 +14,16 @@ import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import java.lang.ref.WeakReference
 
 /**
  * Lightweight, non-focusable, non-blocking top status pill for background/startup sync.
- * Attaches to the window decor overlay with high elevation and falls back to Toast if unattached.
+ * Attaches cleanly to the window decor overlay and stays silent during playback.
  */
 internal object SyncStatusBanner {
 
     private val handler = Handler(Looper.getMainLooper())
     private var bannerRef: WeakReference<View>? = null
-    private var toastRef: WeakReference<Toast>? = null
     private var hideRunnable: Runnable? = null
 
     fun show(
@@ -36,23 +34,21 @@ internal object SyncStatusBanner {
         autoHideMs: Long = 2_200L,
     ) {
         if (activity == null || activity.isFinishing || activity.isDestroyed) return
+        if (AutoSync.isPlaybackUiOpen(activity)) return
         handler.post {
             if (activity.isFinishing || activity.isDestroyed) return@post
-            // Don't float over DeviceSync's own full-screen overlay.
-            if (DeviceSyncPlugin.currentActivity === activity) return@post
+            // Don't float over DeviceSync's own full-screen overlay or active player UI.
+            if (DeviceSyncPlugin.currentActivity === activity || AutoSync.isPlaybackUiOpen(activity)) return@post
 
             val decor = activity.window?.decorView as? ViewGroup
             val host = (decor as? FrameLayout)
                 ?: activity.findViewById<ViewGroup>(android.R.id.content)
             if (host == null || (decor != null && !decor.isAttachedToWindow)) {
-                showFallbackToast(activity, text, autoHideMs)
                 return@post
             }
 
             cancelPendingHide()
             removeCurrentBanner()
-            toastRef?.get()?.cancel()
-            toastRef = null
 
             fun dp(value: Float): Int = TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP,
@@ -129,7 +125,6 @@ internal object SyncStatusBanner {
                 row.bringToFront()
             }.isSuccess
             if (!attached) {
-                showFallbackToast(activity, text, autoHideMs)
                 return@post
             }
             bannerRef = WeakReference(row)
@@ -142,22 +137,10 @@ internal object SyncStatusBanner {
         }
     }
 
-    private fun showFallbackToast(activity: Activity, text: String, autoHideMs: Long) {
-        runCatching {
-            toastRef?.get()?.cancel()
-            val dur = if (autoHideMs > 2_500L) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
-            val toast = Toast.makeText(activity.applicationContext, text, dur)
-            toastRef = WeakReference(toast)
-            toast.show()
-        }
-    }
-
     fun hide() {
         handler.post {
             cancelPendingHide()
             removeCurrentBanner()
-            toastRef?.get()?.cancel()
-            toastRef = null
         }
     }
 

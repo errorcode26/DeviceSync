@@ -101,7 +101,14 @@ object SyncData {
         val nbt = bmkMap.values.maxOrNull() ?: 0L
         val histSum = histMap.keys.sumOf { it.toLong() }
         val bmkSum = bmkMap.keys.sumOf { it.toLong() }
-        "${DataStoreHelper.selectedKeyIndex}:${histMap.size}:${bmkMap.size}:${watIds.size}:${plugins.size}:$pluginVersionSum:$pluginNameSum:$repoCount:$repoSum:$posCount:$nht:$nbt:$histSum:$bmkSum"
+        val ctx = runCatching { CloudStreamApp.context }.getOrNull()
+        val settingsSig = if (ctx != null) {
+            val s = PluginSettingsStore.readSnapshot(ctx, DataStoreHelper.selectedKeyIndex.coerceAtLeast(0))
+            "${s.size}:${s.sumOf { (it.key.hashCode().toLong() shl 16) xor it.value.hashCode().toLong() }}"
+        } else {
+            "0:0"
+        }
+        "${DataStoreHelper.selectedKeyIndex}:${histMap.size}:${bmkMap.size}:${watIds.size}:${plugins.size}:$pluginVersionSum:$pluginNameSum:$repoCount:$repoSum:$posCount:$nht:$nbt:$histSum:$bmkSum:$settingsSig"
     }.getOrElse { "" }
 
     fun snapshot(
@@ -135,9 +142,20 @@ object SyncData {
             if (calibrated != row.bookmarkedTime) row.copy(bookmarkedTime = calibrated) else row
         }
         val episodeProgress = if (scope.history) readEpisodeProgress() else emptyList()
+        val ctx = if (scope.pluginSettings) runCatching { CloudStreamApp.context }.getOrNull() else null
+        val settings = if (ctx != null && scope.pluginSettings) {
+            PluginSettingsStore.readSnapshot(
+                context = ctx,
+                activeAccountIndex = DataStoreHelper.selectedKeyIndex.coerceAtLeast(0),
+                recordedTimes = ledger.pluginSettingTimes(),
+                defaultTimestamp = SyncClock.nowUtcMs(),
+            )
+        } else {
+            emptyList()
+        }
         return SyncPayload(
             device = deviceName,
-            isNewDevice = inv.isNew && episodeProgress.isEmpty(),
+            isNewDevice = inv.isNew && episodeProgress.isEmpty() && settings.isEmpty(),
             account = currentAccountName(),
             accountIndex = DataStoreHelper.selectedKeyIndex,
             historyCount = inv.history,
@@ -157,6 +175,8 @@ object SyncData {
             pluginTombstones = if (scope.plugins) ledger.pluginTombstones() else emptyList(),
             repoTombstones = if (scope.plugins) ledger.repoTombstones() else emptyList(),
             repoUpdatedAt = if (scope.plugins) ledger.repoTimes() else emptyMap(),
+            pluginSettings = settings,
+            pluginSettingTombstones = if (scope.pluginSettings) ledger.pluginSettingTombstones() else emptyList(),
             hlcTime = hlc?.physicalMs ?: 0L,
             hlcLogical = hlc?.logical ?: 0,
         )
@@ -305,16 +325,38 @@ object SyncData {
         )
     }
 
-    /** Notifies Home, Library, Plugins, and Repositories views so synced changes show up live. */
-    fun refreshApp() {
-        val events: List<() -> Unit> = listOf(
-            { MainActivity.afterPluginsLoadedEvent.invoke(false) },
-            { MainActivity.afterRepositoryLoadedEvent.invoke(true) },
-            { MainActivity.bookmarksUpdatedEvent.invoke(true) },
-            { MainActivity.reloadHomeEvent.invoke(true) },
-            { MainActivity.reloadLibraryEvent.invoke(true) },
-        )
+    /** Notifies only the CloudStream views whose synced data changed, avoiding full homepage reloads. */
+    fun refreshApp(
+        refreshPlugins: Boolean = false,
+        refreshRepos: Boolean = false,
+        refreshBookmarksAndLibrary: Boolean = true,
+    ) {
+        val events = mutableListOf<() -> Unit>()
+        if (refreshPlugins) events += { MainActivity.afterPluginsLoadedEvent.invoke(false) }
+        if (refreshRepos) events += { MainActivity.afterRepositoryLoadedEvent.invoke(true) }
+        if (refreshBookmarksAndLibrary) {
+            // `bookmarksUpdatedEvent` triggers `HomeViewModel.reloadStored()` (Continue Watching + Bookmarks)
+            // without calling `reloadHomeEvent(true)`, which clears and re-fetches the whole homepage feed.
+            events += { MainActivity.bookmarksUpdatedEvent.invoke(true) }
+            events += { MainActivity.reloadLibraryEvent.invoke(true) }
+        }
         events.forEach { fire -> runCatching { fire() } }
+    }
+
+    fun refreshApp(result: SyncResult) {
+        val pluginsChanged = (result.pluginsInstalled + result.pluginsDeleted + result.pluginsRepaired) > 0
+        val reposChanged = (result.reposAdded + result.reposDeleted) > 0
+        val listsChanged = (
+            result.historyAdded + result.historyUpdated + result.historyDeleted +
+                result.bookmarksAdded + result.bookmarksUpdated + result.bookmarksDeleted +
+                result.watchedAdded + result.watchedDeleted + result.progressUpdated
+            ) > 0
+        if (!pluginsChanged && !reposChanged && !listsChanged) return
+        refreshApp(
+            refreshPlugins = pluginsChanged,
+            refreshRepos = reposChanged,
+            refreshBookmarksAndLibrary = listsChanged,
+        )
     }
 
     /** Cleans out broken headless Continue Watching rows that Home never displays anyway. */
@@ -355,15 +397,16 @@ object SyncData {
         CloudStreamApp.removeKey("${DataStoreHelper.currentAccount}/$VIDEO_POS_DUR", episodeId.toString())
     }
 
-    private fun readHistory(): List<HistoryRecord> =
-        DataStoreHelper.getAllResumeStateIds().orEmpty().mapNotNull { id ->
-            if (id == 0) return@mapNotNull null
-            val resume = DataStoreHelper.getLastWatched(id) ?: return@mapNotNull null
-            val header = readHeaderCache(id) ?: return@mapNotNull null
-            if (header.name.isBlank()) return@mapNotNull null
+    private fun readHistory(): List<HistoryRecord> {
+        val byParent = linkedMapOf<Int, HistoryRecord>()
+        DataStoreHelper.getAllResumeStateIds().orEmpty().forEach { id ->
+            if (id == 0) return@forEach
+            val resume = DataStoreHelper.getLastWatched(id) ?: return@forEach
+            val header = readHeaderCache(id) ?: return@forEach
+            if (header.name.isBlank()) return@forEach
             val position = DataStoreHelper.getViewPos(resume.episodeId)
 
-            HistoryRecord(
+            val row = HistoryRecord(
                 parentId = resume.parentId,
                 episodeId = resume.episodeId,
                 episode = resume.episode,
@@ -378,7 +421,15 @@ object SyncData {
                 position = position?.position ?: 0L,
                 duration = position?.duration ?: 0L,
             )
+            val cur = byParent[row.parentId]
+            if (cur == null || row.updateTime > cur.updateTime ||
+                (row.updateTime == cur.updateTime && row.position > cur.position)
+            ) {
+                byParent[row.parentId] = row
+            }
         }
+        return byParent.values.toList()
+    }
 
     private fun readBookmarkedDataSafe(): List<DataStoreHelper.BookmarkedData>? {
         val bulk = runCatching { DataStoreHelper.getAllBookmarkedData() }
@@ -395,12 +446,13 @@ object SyncData {
 
     private fun readBookmarks(): List<BookmarkRecord> {
         val raw = readBookmarkedDataSafe() ?: return emptyList()
-        return raw.mapNotNull { data ->
-            val id = data.id ?: return@mapNotNull null
+        val byId = linkedMapOf<Int, BookmarkRecord>()
+        raw.forEach { data ->
+            val id = data.id ?: return@forEach
             val state = DataStoreHelper.getResultWatchState(id)
-            if (state == WatchType.NONE) return@mapNotNull null
+            if (state == WatchType.NONE) return@forEach
 
-            BookmarkRecord(
+            val row = BookmarkRecord(
                 id = id,
                 watchState = state.internalId,
                 bookmarkedTime = data.bookmarkedTime,
@@ -413,7 +465,14 @@ object SyncData {
                 year = data.year,
                 plot = data.plot,
             )
+            val cur = byId[row.id]
+            if (cur == null || row.bookmarkedTime > cur.bookmarkedTime ||
+                (row.bookmarkedTime == cur.bookmarkedTime && row.latestUpdatedTime > cur.latestUpdatedTime)
+            ) {
+                byId[row.id] = row
+            }
         }
+        return byId.values.toList()
     }
 
     private fun readWatchedEpisodes(ledger: SyncLedger): List<WatchedEpisodeRecord> {

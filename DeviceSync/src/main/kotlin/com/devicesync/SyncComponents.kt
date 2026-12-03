@@ -498,14 +498,21 @@ internal fun ScopeToggles(
     scope: SyncScope,
     enabled: Boolean,
     onPlugins: (Boolean) -> Unit,
+    onPluginSettings: (Boolean) -> Unit,
     onHistory: (Boolean) -> Unit,
     onBookmarks: (Boolean) -> Unit,
 ) {
     CheckRow(
-        label = "Plugins",
+        label = "Plugins & repos",
         checked = scope.plugins,
         enabled = enabled,
     ) { onPlugins(!scope.plugins) }
+
+    CheckRow(
+        label = "Plugin settings",
+        checked = scope.pluginSettings,
+        enabled = enabled,
+    ) { onPluginSettings(!scope.pluginSettings) }
 
     CheckRow(
         label = "Watch history & episodes",

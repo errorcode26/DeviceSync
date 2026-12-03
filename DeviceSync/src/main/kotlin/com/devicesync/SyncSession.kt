@@ -146,7 +146,11 @@ object SyncSession {
                 syncStatus = result.summary()
                 progress = 1f
                 DeviceSyncPlugin.currentActivity?.let { activity ->
-                    activity.runOnUiThread { SyncData.refreshApp() }
+                    if (result.ok && result.localChangeCount > 0) {
+                        activity.runOnUiThread {
+                            AutoSync.suppressChanges { SyncData.refreshApp(result) }
+                        }
+                    }
                 }
             },
         )
@@ -342,7 +346,9 @@ object SyncSession {
             progress = 1f
 
             activity.runOnUiThread {
-                SyncData.refreshApp()
+                if (result.ok && result.localChangeCount > 0) {
+                    AutoSync.suppressChanges { SyncData.refreshApp(result) }
+                }
                 onFinished(result)
             }
         }.apply { isDaemon = true }.start()

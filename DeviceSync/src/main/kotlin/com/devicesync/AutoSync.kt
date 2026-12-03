@@ -4,9 +4,12 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import android.view.WindowInsets
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.plugins.PLUGINS_KEY
@@ -25,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Event-driven + adaptive foreground keep-fresh background sync for GitHub Cloud Sync:
  * - Startup / profile-switch pull with quiet non-spammy top status pill (shown only when data moves or errors).
- * - Adaptive foreground ETag `304` poll (`45s -> 90s -> 180s -> 300s`, paused during active playback).
+ * - Adaptive foreground ETag `304` poll (`12s -> 20s -> 40s -> 60s`, paused during active playback).
  * - Playback scrobbling on pause/stop (`10s` tick-silence / `800ms` exit flush) + `5m` safety checkpoint
  *   instead of pushing mid-movie every 25 seconds.
  * - Same-LAN instant wakeup via UDP nudge (`CloudNudge`, `3s` dedupe).
@@ -33,16 +36,17 @@ import java.util.concurrent.atomic.AtomicInteger
 object AutoSync {
 
     private const val STARTUP_DELAY_MS = 600L
-    private val FOREGROUND_POLL_STEPS_MS = longArrayOf(45_000L, 90_000L, 180_000L, 300_000L)
-    private const val MIN_IDLE_RESUME_MS = 30_000L
+    private val FOREGROUND_POLL_STEPS_MS = longArrayOf(12_000L, 20_000L, 40_000L, 60_000L)
+    private const val MIN_IDLE_RESUME_MS = 8_000L
     private const val NUDGE_DEBOUNCE_MS = 3_000L
     private const val ACTION_DEBOUNCE_MS = 5_000L
     private const val PLAYBACK_PAUSE_FLUSH_MS = 10_000L
     private const val LONG_PLAY_CHECKPOINT_MS = 300_000L
     private const val PLAYBACK_QUIET_WINDOW_MS = 15_000L
     private const val STOP_FLUSH_DELAY_MS = 800L
+    private const val MIN_BACKGROUND_SYNC_GAP_MS = 3_000L
 
-    private val BACKOFF_MS = longArrayOf(60_000L, 300_000L, 900_000L)
+    private val BACKOFF_MS = GitHubTrafficGovernor.BACKOFF_STEPS_MS
 
     private val handler = Handler(Looper.getMainLooper())
     private val inFlight = AtomicBoolean(false)
@@ -66,6 +70,9 @@ object AutoSync {
     @Volatile
     private var lastPlaybackTickAtMs = 0L
 
+    @Volatile
+    private var pendingPlaybackCatchUp = false
+
     private var lastAttemptByProfile = mutableMapOf<Int, Long>()
     private var dirtyProfiles = mutableSetOf<Int>()
     private var discreteDirtySinceMs = 0L
@@ -75,12 +82,19 @@ object AutoSync {
     private var pendingShowBanner = false
     private var lastProfileIndex = -1
     private var lastNudgeAcceptedAtMs = 0L
+    private var lastBackgroundRunMonoMs = 0L
 
     private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
     private var pendingRunnable: Runnable? = null
     private var foregroundPollRunnable: Runnable? = null
     private var prefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var watchedPrefs: SharedPreferences? = null
+
+    @Volatile
+    private var cachedPlayerHolderId: Int? = null
+
+    @Volatile
+    private var cachedPlayerViewId: Int? = null
 
     private val bookmarkListener: (Boolean) -> Unit = { _ ->
         if (!isSuppressed()) {
@@ -128,7 +142,9 @@ object AutoSync {
         appContext = appCtx
         started = true
         GitHubSync.deviceName(appCtx)
-        SyncClock.restoreFromPrefs(GitHubAuth.prefs(appCtx))
+        val ghPrefs = GitHubAuth.prefs(appCtx)
+        SyncClock.restoreFromPrefs(ghPrefs)
+        consecutiveFailures.set(GitHubTrafficGovernor.failureCount(ghPrefs))
         lastProfileIndex = activeProfileIndex()
 
         // Plugin loads after MainActivity.onResume() has already fired at cold start; seed it so
@@ -140,15 +156,26 @@ object AutoSync {
             val cb = object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityResumed(activity: Activity) {
                     val wasBackground: Boolean
+                    val returningFromPlayback: Boolean
                     val profile = activeProfileIndex()
+                    val playbackNowOpen = isPlaybackUiOpen(activity)
                     synchronized(stateLock) {
                         wasBackground = trackResumedActivity(activity)
-                        if (wasBackground) idlePollTier = 0
+                        returningFromPlayback = !playbackNowOpen && pendingPlaybackCatchUp
+                        if (wasBackground || returningFromPlayback) {
+                            idlePollTier = 0
+                        }
+                        if (returningFromPlayback) {
+                            pendingPlaybackCatchUp = false
+                        }
                     }
                     val monoNow = SyncClock.monotonicMs()
                     val lastForProfile = synchronized(stateLock) { lastAttemptByProfile[profile] }
                     val cooldown = maxOf(MIN_IDLE_RESUME_MS, currentBackoffMs())
-                    if (wasBackground && (lastForProfile == null || monoNow - lastForProfile >= cooldown)) {
+                    if ((wasBackground || returningFromPlayback) &&
+                        !playbackNowOpen &&
+                        (lastForProfile == null || monoNow - lastForProfile >= cooldown)
+                    ) {
                         scheduleSync(
                             delayMs = STARTUP_DELAY_MS,
                             showBanner = false,
@@ -224,6 +251,10 @@ object AutoSync {
                     GitHubSync.isAutoSyncPluginsEnabled(appCtx) -> {
                     onLocalMutation(isDiscreteAction = true)
                 }
+                GitHubSync.isAutoSyncPluginsEnabled(appCtx) &&
+                    PluginSettingsStore.isSyncableDataStoreKey(key, activeProfileIndex()) -> {
+                    onLocalMutation(isDiscreteAction = true)
+                }
             }
         }
         watchedPrefs = prefs
@@ -290,18 +321,61 @@ object AutoSync {
 
     fun recordSuccess() {
         consecutiveFailures.set(0)
+        appContext?.let { GitHubTrafficGovernor.recordBackgroundSuccess(GitHubAuth.prefs(it)) }
     }
 
     private fun isSuppressed(): Boolean =
         suppressDepth > 0 || SyncClock.monotonicMs() < suppressUntilMs
 
+    fun isPlaybackUiOpen(activity: Activity? = currentResumedActivity()): Boolean {
+        val recentTick = lastPlaybackTickAtMs > 0L &&
+            (SyncClock.monotonicMs() - lastPlaybackTickAtMs) < PLAYBACK_QUIET_WINDOW_MS
+        if (recentTick) return true
+        val inPip = runCatching { CommonActivity.isInPIPMode || CommonActivity.isPipDesired }.getOrDefault(false)
+        if (inPip) return true
+        if (activity == null || activity.isFinishing || activity.isDestroyed) return false
+        if (activity.javaClass.simpleName.contains("Player", ignoreCase = true)) return true
+
+        val res = activity.resources
+        val pkg = activity.packageName
+        val holderId = cachedPlayerHolderId ?: res.getIdentifier("player_holder", "id", pkg).also {
+            cachedPlayerHolderId = it
+        }
+        if (holderId != 0 && runCatching { activity.findViewById<View>(holderId)?.isShown == true }.getOrDefault(false)) {
+            return true
+        }
+        val playerViewId = cachedPlayerViewId ?: res.getIdentifier("player_view", "id", pkg).also {
+            cachedPlayerViewId = it
+        }
+        if (playerViewId != 0 && runCatching { activity.findViewById<View>(playerViewId)?.isShown == true }.getOrDefault(false)) {
+            return true
+        }
+
+        val decor = activity.window?.decorView ?: return false
+        val statusBarHidden = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { decor.rootWindowInsets?.isVisible(WindowInsets.Type.statusBars()) == false }.getOrDefault(false)
+        } else {
+            @Suppress("DEPRECATION")
+            (decor.systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN) != 0
+        }
+        return statusBarHidden
+    }
+
     private fun activeProfileIndex(): Int =
         DataStoreHelper.selectedKeyIndex.coerceAtLeast(0)
 
     private fun currentBackoffMs(): Long {
-        val fails = consecutiveFailures.get()
+        val prefsFails = appContext?.let { GitHubTrafficGovernor.failureCount(GitHubAuth.prefs(it)) } ?: 0
+        val fails = maxOf(consecutiveFailures.get(), prefsFails)
         if (fails <= 0) return 0L
         return BACKOFF_MS[(fails - 1).coerceIn(0, BACKOFF_MS.lastIndex)]
+    }
+
+    private fun cooldownWaitMs(context: Context): Long {
+        val now = SyncClock.nowUtcMs()
+        val rateWait = (GitHubSync.rateLimitedUntilMs(context) - now).coerceAtLeast(0L)
+        val backoffWait = GitHubTrafficGovernor.backgroundBackoffRemainingMs(GitHubAuth.prefs(context), now)
+        return maxOf(rateWait, backoffWait)
     }
 
     private fun onLocalMutation(isDiscreteAction: Boolean) {
@@ -319,8 +393,10 @@ object AutoSync {
 
         // Scrobble mode: while player ticks continuously arrive every few seconds, push the 10s
         // pause/stop detector forward up to a 5-min safety checkpoint instead of pushing mid-scene.
+        SyncStatusBanner.hide()
         val (skipSchedule, delay) = synchronized(stateLock) {
             lastPlaybackTickAtMs = now
+            pendingPlaybackCatchUp = true
             dirtyProfiles += profile
             idlePollTier = 0
             if (playbackDirtySinceMs == 0L) playbackDirtySinceMs = now
@@ -354,8 +430,9 @@ object AutoSync {
         if (!GitHubSync.isAutoSyncEnabled(ctx)) return
 
         val monoNow = SyncClock.monotonicMs()
-        val rateWait = (GitHubSync.rateLimitedUntilMs(ctx) - SyncClock.nowUtcMs()).coerceAtLeast(0L)
-        val effectiveDelay = maxOf(delayMs, rateWait)
+        val rawCooldown = cooldownWaitMs(ctx)
+        val cooldownWithJitter = if (rawCooldown > 0L) rawCooldown + GitHubTrafficGovernor.jitterMs(500L, 2_500L) else 0L
+        val effectiveDelay = maxOf(delayMs, cooldownWithJitter)
         val desiredDueAt = monoNow + effectiveDelay
 
         synchronized(stateLock) {
@@ -378,8 +455,15 @@ object AutoSync {
 
     private fun ensureForegroundPollRunning() {
         if (!started || foregroundPollRunnable != null) return
-        val stepDelay = synchronized(stateLock) {
+        val baseStep = synchronized(stateLock) {
             FOREGROUND_POLL_STEPS_MS[idlePollTier.coerceIn(0, FOREGROUND_POLL_STEPS_MS.lastIndex)]
+        }
+        val cooldownWait = appContext?.let { cooldownWaitMs(it) } ?: 0L
+        val rawDelay = maxOf(baseStep, cooldownWait, currentBackoffMs())
+        val stepDelay = rawDelay + if (cooldownWait > 0L) {
+            GitHubTrafficGovernor.jitterMs(500L, 2_500L)
+        } else {
+            GitHubTrafficGovernor.jitterMs(0L, 2_500L)
         }
         val ticker = object : Runnable {
             override fun run() {
@@ -435,7 +519,11 @@ object AutoSync {
             lastNudgeAcceptedAtMs = monoNow
             idlePollTier = 0
         }
-        scheduleSync(delayMs = 250L, showBanner = false, forceImmediateWindow = true)
+        scheduleSync(
+            delayMs = 250L + GitHubTrafficGovernor.jitterMs(0L, 900L),
+            showBanner = false,
+            forceImmediateWindow = true,
+        )
     }
 
     private fun runInBackground(context: Context) {
@@ -448,12 +536,20 @@ object AutoSync {
         }
         if (!started || !GitHubSync.isAutoSyncEnabled(context)) return
 
-        val now = SyncClock.nowUtcMs()
-        if (now < GitHubSync.rateLimitedUntilMs(context)) {
+        if (cooldownWaitMs(context) > 0L) {
             scheduleSync(delayMs = ACTION_DEBOUNCE_MS, showBanner = showBanner, forceImmediateWindow = false)
             return
         }
         val monoNow = SyncClock.monotonicMs()
+        val sinceLastGlobal = if (lastBackgroundRunMonoMs > 0L) monoNow - lastBackgroundRunMonoMs else Long.MAX_VALUE
+        if (sinceLastGlobal < MIN_BACKGROUND_SYNC_GAP_MS) {
+            scheduleSync(
+                delayMs = (MIN_BACKGROUND_SYNC_GAP_MS - sinceLastGlobal) + GitHubTrafficGovernor.jitterMs(150L, 750L),
+                showBanner = showBanner,
+                forceImmediateWindow = false,
+            )
+            return
+        }
         val backoff = currentBackoffMs()
         val lastAttempt = synchronized(stateLock) { lastAttemptByProfile[profile] }
         if (backoff > 0L && lastAttempt != null && monoNow - lastAttempt < backoff) return
@@ -464,13 +560,14 @@ object AutoSync {
             discreteDirtySinceMs = 0L
             playbackDirtySinceMs = 0L
             lastAttemptByProfile[profile] = monoNow
+            lastBackgroundRunMonoMs = monoNow
         }
 
         val activeUi = {
             (currentResumedActivity() ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
                 ?.takeIf { !it.isDestroyed && !it.isFinishing }
         }
-        if (showBanner) {
+        if (showBanner && !isPlaybackUiOpen(activeUi())) {
             SyncStatusBanner.show(activeUi(), "Switching profile sync...", inProgress = true, autoHideMs = 4_000L)
         }
 
@@ -482,11 +579,12 @@ object AutoSync {
                 val res = GitHubSync.syncNow(
                     context = context,
                     activity = activity,
-                    scope = SyncScope(plugins = syncPlugins, history = true, bookmarks = true),
+                    scope = SyncScope(plugins = syncPlugins, history = true, bookmarks = true, pluginSettings = syncPlugins),
                     isBackground = true,
                 )
+                val suppressOverlay = isPlaybackUiOpen(activeUi())
                 if (res.ok) {
-                    consecutiveFailures.set(0)
+                    recordSuccess()
                     val changed = res.localChangeCount > 0 || res.pushed
                     synchronized(stateLock) {
                         idlePollTier = if (changed) {
@@ -495,29 +593,34 @@ object AutoSync {
                             (idlePollTier + 1).coerceAtMost(FOREGROUND_POLL_STEPS_MS.lastIndex)
                         }
                     }
-                    val playingNow = lastPlaybackTickAtMs > 0L &&
-                        (SyncClock.monotonicMs() - lastPlaybackTickAtMs) < PLAYBACK_QUIET_WINDOW_MS
-                    when {
-                        res.localChangeCount > 0 ->
-                            SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 2_200L)
-                        res.pushed && !playingNow ->
-                            SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_600L)
-                        showBanner ->
-                            SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_000L)
+                    if (!suppressOverlay) {
+                        when {
+                            res.localChangeCount > 0 ->
+                                SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 2_200L)
+                            res.pushed ->
+                                SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_600L)
+                            showBanner ->
+                                SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_000L)
+                        }
+                    } else {
+                        SyncStatusBanner.hide()
                     }
                 } else {
                     if (res.resetDetected) {
-                        consecutiveFailures.set(0)
-                        SyncStatusBanner.show(
-                            activeUi(),
-                            res.shortBannerText(),
-                            inProgress = false,
-                            isError = true,
-                            autoHideMs = 3_000L,
-                        )
+                        recordSuccess()
+                        if (!suppressOverlay) {
+                            SyncStatusBanner.show(
+                                activeUi(),
+                                res.shortBannerText(),
+                                inProgress = false,
+                                isError = true,
+                                autoHideMs = 3_000L,
+                            )
+                        }
                     } else {
-                        val fails = consecutiveFailures.incrementAndGet()
-                        if (showBanner || fails == 1) {
+                        val fails = GitHubTrafficGovernor.recordBackgroundFailure(GitHubAuth.prefs(context))
+                        consecutiveFailures.set(fails)
+                        if (!suppressOverlay && (showBanner || fails == 1)) {
                             SyncStatusBanner.show(
                                 activeUi(),
                                 res.shortBannerText(),
@@ -529,7 +632,8 @@ object AutoSync {
                     }
                 }
             } catch (_: Exception) {
-                val fails = consecutiveFailures.incrementAndGet()
+                val fails = GitHubTrafficGovernor.recordBackgroundFailure(GitHubAuth.prefs(context))
+                consecutiveFailures.set(fails)
                 if (showBanner || fails == 1) SyncStatusBanner.hide()
             } finally {
                 synchronized(stateLock) {

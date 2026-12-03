@@ -20,6 +20,8 @@ package com.devicesync
  * R|url[|updatedAt]
  * WE|episodeId|updatedAt
  * EP|episodeId|position|duration
+ * PS|compositeKey|type|value|updatedAt
+ * TPS|compositeKey|time
  * TH|id|time
  * TB|id|time
  * TW|id|time
@@ -133,6 +135,18 @@ object SyncWire {
             append("TR|").append(escape(tomb.key)).append('|').append(tomb.time).append('\n')
         }
 
+        payload.pluginSettings.forEach { setting ->
+            append("PS|").append(escape(setting.key))
+                .append('|').append(escape(setting.valueType))
+                .append('|').append(escape(setting.value))
+                .append('|').append(setting.updatedAt)
+                .append('\n')
+        }
+
+        payload.pluginSettingTombstones.forEach { tomb ->
+            append("TPS|").append(escape(tomb.key)).append('|').append(tomb.time).append('\n')
+        }
+
         payload.knownDevices.forEach { dev ->
             append("D")
             append('|').append(escape(dev.deviceId))
@@ -195,6 +209,8 @@ object SyncWire {
         val pluginTombstones = mutableListOf<KeyTombstone>()
         val repoTombstones = mutableListOf<KeyTombstone>()
         val repoUpdatedAt = linkedMapOf<String, Long>()
+        val pluginSettings = mutableListOf<PluginSettingRecord>()
+        val pluginSettingTombstones = mutableListOf<KeyTombstone>()
         val warnings = mutableListOf<String>()
         if (!hasHeader) warnings += "Missing header; recovered valid rows."
 
@@ -284,6 +300,14 @@ object SyncWire {
                     repoTombstones += it
                     parsedValidRecordOrMeta = true
                 }
+                line.startsWith("PS|") -> decodePluginSetting(line)?.let {
+                    pluginSettings += it
+                    parsedValidRecordOrMeta = true
+                }
+                line.startsWith("TPS|") -> decodeKeyTombstone(line)?.let {
+                    pluginSettingTombstones += it
+                    parsedValidRecordOrMeta = true
+                }
                 line.startsWith("D|") -> decodeDevice(line)?.let {
                     knownDevices += it
                     parsedValidRecordOrMeta = true
@@ -318,6 +342,8 @@ object SyncWire {
             pluginTombstones = pluginTombstones,
             repoTombstones = repoTombstones,
             repoUpdatedAt = repoUpdatedAt,
+            pluginSettings = pluginSettings,
+            pluginSettingTombstones = pluginSettingTombstones,
             dbEpoch = dbEpoch,
             hlcTime = hlcTime,
             hlcLogical = hlcLogical,
@@ -400,6 +426,18 @@ object SyncWire {
         val time = f[2].toLongOrNull() ?: return null
         return KeyTombstone(key, time)
     }
+
+    private fun decodePluginSetting(line: String): PluginSettingRecord? {
+        val f = line.split('|')
+        if (f.size < 5) return null
+        val key = unescape(f[1]).takeIf { it.isNotBlank() } ?: return null
+        val valueType = unescape(f[2]).takeIf { it in VALID_SETTING_TYPES } ?: return null
+        val value = unescape(f[3])
+        val updatedAt = f[4].toLongOrNull() ?: return null
+        return PluginSettingRecord(key, valueType, value, updatedAt)
+    }
+
+    private val VALID_SETTING_TYPES = setOf("S", "B", "I", "L", "F", "SS")
 
     private fun decodeEpisodeProgress(line: String): EpisodeProgressRecord? {
         val f = line.split('|')

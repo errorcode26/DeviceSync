@@ -36,6 +36,10 @@ class SyncLedger(
         private const val KEY_REPO_TIMES = "global_known_repos"
         private const val KEY_PLUGIN_TOMBSTONES = "global_plugin_tombstones"
         private const val KEY_REPO_TOMBSTONES = "global_repo_tombstones"
+        private const val KEY_SETTINGS_INIT = "global_settings_initialized"
+        private const val KEY_SETTING_TIMES = "global_known_setting_times"
+        private const val KEY_SETTING_HASHES = "global_known_setting_hashes"
+        private const val KEY_SETTING_TOMBSTONES = "global_setting_tombstones"
         private const val TOMBSTONE_TTL_MS = 180L * 24 * 60 * 60 * 1000
     }
 
@@ -213,6 +217,34 @@ class SyncLedger(
         removeKeyTombstones(KEY_REPO_TOMBSTONES, keys)
     }
 
+    fun hasPluginSettingBaseline(): Boolean = prefs.getBoolean(KEY_SETTINGS_INIT, false)
+
+    fun markPluginSettingBaseline() {
+        prefs.edit().putBoolean(KEY_SETTINGS_INIT, true).apply()
+    }
+
+    fun pluginSettingTimes(): Map<String, Long> = readStringTimeMap(KEY_SETTING_TIMES, minTime = 0L)
+
+    fun setPluginSettingTimes(times: Map<String, Long>) {
+        writeStringTimeMap(KEY_SETTING_TIMES, times)
+    }
+
+    fun pluginSettingHashes(): Map<String, String> = readStringPairMap(KEY_SETTING_HASHES)
+
+    fun setPluginSettingHashes(hashes: Map<String, String>) {
+        writeStringPairMap(KEY_SETTING_HASHES, hashes)
+    }
+
+    fun pluginSettingTombstones(): List<KeyTombstone> = readKeyTombstones(KEY_SETTING_TOMBSTONES)
+
+    fun storePluginSettingTombstones(tombstones: Collection<KeyTombstone>) {
+        storeKeyTombstones(KEY_SETTING_TOMBSTONES, tombstones)
+    }
+
+    fun removePluginSettingTombstones(keys: Collection<String>) {
+        removeKeyTombstones(KEY_SETTING_TOMBSTONES, keys)
+    }
+
     /** Sweeps tombstones past the 180-day TTL from disk even when no new tombstones arrive. */
     fun pruneExpiredTombstones(now: Long = SyncClock.nowUtcMs()) {
         val cutoff = now - TOMBSTONE_TTL_MS
@@ -224,7 +256,7 @@ class SyncLedger(
                 writeIdTimeMap(prefKey, kept)
             }
         }
-        listOf(KEY_PLUGIN_TOMBSTONES, KEY_REPO_TOMBSTONES).forEach { prefKey ->
+        listOf(KEY_PLUGIN_TOMBSTONES, KEY_REPO_TOMBSTONES, KEY_SETTING_TOMBSTONES).forEach { prefKey ->
             val raw = prefs.getString(prefKey, "") ?: return@forEach
             if (raw.isBlank()) return@forEach
             val kept = readStringTimeMap(prefKey, cutoff)
@@ -330,6 +362,25 @@ class SyncLedger(
 
     private fun writeStringTimeMap(prefKey: String, map: Map<String, Long>) {
         val encoded = map.entries.joinToString("\n") { "${SyncWire.escape(it.key)}|${it.value}" }
+        prefs.edit().putString(prefKey, encoded).apply()
+    }
+
+    private fun readStringPairMap(prefKey: String): Map<String, String> {
+        val raw = prefs.getString(prefKey, "") ?: return emptyMap()
+        if (raw.isBlank()) return emptyMap()
+        val result = linkedMapOf<String, String>()
+        raw.lineSequence().forEach { entry ->
+            val sep = entry.indexOf('|')
+            if (sep <= 0) return@forEach
+            val k = SyncWire.unescape(entry.substring(0, sep))
+            val v = SyncWire.unescape(entry.substring(sep + 1))
+            if (k.isNotBlank()) result[k] = v
+        }
+        return result
+    }
+
+    private fun writeStringPairMap(prefKey: String, map: Map<String, String>) {
+        val encoded = map.entries.joinToString("\n") { "${SyncWire.escape(it.key)}|${SyncWire.escape(it.value)}" }
         prefs.edit().putString(prefKey, encoded).apply()
     }
 }

@@ -26,6 +26,9 @@ data class HttpResult(
     val etag: String? = null,
     val retryAfterMs: Long = 0L,
     val oauthScopes: String? = null,
+    val rateLimitRemaining: Int = -1,
+    val rateLimitResetMs: Long = 0L,
+    val pollIntervalMs: Long = 0L,
 ) {
     val ok: Boolean get() = code in 200..299 && error == null
 
@@ -79,6 +82,15 @@ object SyncHttp {
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Int = 15_000,
     ): HttpResult {
+        val governorWaitMs = GitHubTrafficGovernor.tryAcquire(url, method)
+        if (governorWaitMs > 0L) {
+            return HttpResult(
+                code = 429,
+                body = null,
+                error = "Local anti-spam guard active. Paused ${(governorWaitMs / 1_000L).coerceAtLeast(1L)}s to protect your GitHub quota.",
+                retryAfterMs = governorWaitMs,
+            )
+        }
         val bytes = jsonBody?.toByteArray(Charsets.UTF_8)
         val contentType = "application/json; charset=utf-8"
         if (method.equals("PATCH", ignoreCase = true)) {
@@ -142,6 +154,7 @@ object SyncHttp {
                 retryAfterHeader = connection.getHeaderField("Retry-After"),
                 remainingHeader = connection.getHeaderField("X-RateLimit-Remaining"),
                 resetHeader = connection.getHeaderField("X-RateLimit-Reset"),
+                pollIntervalHeader = connection.getHeaderField("X-Poll-Interval"),
                 oauthScopes = connection.getHeaderField("X-OAuth-Scopes")?.trim(),
             )
         } catch (t: Throwable) {
@@ -241,6 +254,7 @@ object SyncHttp {
                 retryAfterHeader = headers["retry-after"],
                 remainingHeader = headers["x-ratelimit-remaining"],
                 resetHeader = headers["x-ratelimit-reset"],
+                pollIntervalHeader = headers["x-poll-interval"],
                 oauthScopes = headers["x-oauth-scopes"],
             )
         } catch (t: Throwable) {
@@ -309,14 +323,16 @@ object SyncHttp {
         return out.toByteArray()
     }
 
-    private fun buildHttpResult(
+    internal fun buildHttpResult(
         code: Int,
         text: String?,
         etag: String?,
         retryAfterHeader: String?,
         remainingHeader: String?,
         resetHeader: String?,
+        pollIntervalHeader: String? = null,
         oauthScopes: String?,
+        nowMs: Long = SyncClock.nowUtcMs(),
     ): HttpResult {
         // The server puts a human reason in `ERROR\nreason=...`; keep it.
         val detail = if (code in 200..299 || code == 304) {
@@ -328,13 +344,19 @@ object SyncHttp {
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
         }
+        val remaining = remainingHeader?.trim()?.toIntOrNull() ?: -1
+        val resetEpochSec = resetHeader?.trim()?.toLongOrNull() ?: 0L
+        val pollSec = pollIntervalHeader?.trim()?.toLongOrNull() ?: 0L
         return HttpResult(
             code = code,
             body = if (code in 200..299) text else null,
             error = detail,
             etag = etag,
-            retryAfterMs = parseRetryDelayMs(retryAfterHeader, remainingHeader, resetHeader, code),
+            retryAfterMs = parseRetryDelayMs(retryAfterHeader, remainingHeader, resetHeader, code, nowMs),
             oauthScopes = oauthScopes,
+            rateLimitRemaining = remaining,
+            rateLimitResetMs = if (resetEpochSec > 0L) resetEpochSec * 1_000L else 0L,
+            pollIntervalMs = if (pollSec > 0L) (pollSec * 1_000L).coerceAtMost(300_000L) else 0L,
         )
     }
 

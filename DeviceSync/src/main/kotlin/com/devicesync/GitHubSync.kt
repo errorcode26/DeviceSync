@@ -263,6 +263,9 @@ object GitHubSync {
         var totalWatchAdd = 0
         var totalWatchDel = 0
         var totalProg = 0
+        var totalSetUpd = 0
+        var totalSetDel = 0
+        var totalPlugRep = 0
         val errors = mutableListOf<String>()
 
         AutoSync.suppressChanges {
@@ -301,6 +304,9 @@ object GitHubSync {
                     totalWatchAdd += res.watchedAdded
                     totalWatchDel += res.watchedDeleted
                     totalProg += res.progressUpdated
+                    totalSetUpd += res.settingsUpdated
+                    totalSetDel += res.settingsDeleted
+                    totalPlugRep += res.pluginsRepaired
                     if (!res.ok && !res.message.isNullOrBlank()) {
                         errors += "${prof.name}: ${res.message}"
                     }
@@ -311,14 +317,22 @@ object GitHubSync {
             }
         }
 
-        val totalChanges = totalHistAdd + totalHistUpd + totalHistDel +
+        val listsChanged = (totalHistAdd + totalHistUpd + totalHistDel +
             totalBmkAdd + totalBmkUpd + totalBmkDel +
-            totalPlug + totalPlugDel + totalRepo + totalRepoDel +
-            totalWatchAdd + totalWatchDel + totalProg
-        if (totalChanges > 0) {
-            AutoSync.suppressChanges {
-                activity?.runOnUiThread { SyncData.refreshApp() } ?: SyncData.refreshApp()
+            totalWatchAdd + totalWatchDel + totalProg) > 0
+        val pluginsChanged = (totalPlug + totalPlugDel + totalPlugRep) > 0
+        val reposChanged = (totalRepo + totalRepoDel) > 0
+        if (pluginsChanged || reposChanged || listsChanged) {
+            val refreshUi = {
+                AutoSync.suppressChanges {
+                    SyncData.refreshApp(
+                        refreshPlugins = pluginsChanged,
+                        refreshRepos = reposChanged,
+                        refreshBookmarksAndLibrary = listsChanged,
+                    )
+                }
             }
+            activity?.runOnUiThread(refreshUi) ?: refreshUi()
         }
 
         val okCount = profiles.size - errors.size.coerceAtMost(profiles.size)
@@ -340,6 +354,9 @@ object GitHubSync {
             watchedAdded = totalWatchAdd,
             watchedDeleted = totalWatchDel,
             progressUpdated = totalProg,
+            settingsUpdated = totalSetUpd,
+            settingsDeleted = totalSetDel,
+            pluginsRepaired = totalPlugRep,
         )
     }
 
@@ -479,13 +496,17 @@ object GitHubSync {
         var watchedAdded: Int = 0,
         var watchedDeleted: Int = 0,
         var progressUpdated: Int = 0,
+        var settingsUpdated: Int = 0,
+        var settingsDeleted: Int = 0,
+        var pluginsRepaired: Int = 0,
         val errors: MutableList<String> = mutableListOf(),
     ) {
         val totalLocalChanges: Int
             get() = historyAdded + historyUpdated + historyDeleted +
                 bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
                 pluginsInstalled + pluginsDeleted + reposAdded + reposDeleted +
-                watchedAdded + watchedDeleted + progressUpdated
+                watchedAdded + watchedDeleted + progressUpdated +
+                settingsUpdated + settingsDeleted + pluginsRepaired
     }
 
     private data class CloudWriteResult(
@@ -514,20 +535,24 @@ object GitHubSync {
         suppressUiRefresh: Boolean = false,
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): SyncResult = synchronized(syncLock) {
-        val started = SyncClock.monotonicMs()
-        val prefs = GitHubAuth.prefs(context)
-        SyncClock.restoreFromPrefs(prefs)
-        val accountIdx = DataStoreHelper.selectedKeyIndex
-        val counters = SyncCounters()
+        GitHubTrafficGovernor.withTrafficScope(isBackground) {
+            val started = SyncClock.monotonicMs()
+            val prefs = GitHubAuth.prefs(context)
+            SyncClock.restoreFromPrefs(prefs)
+            val accountIdx = DataStoreHelper.selectedKeyIndex
+            val counters = SyncCounters()
 
-        if (!scope.any) return failSync(prefs, accountIdx, started, "Pick at least one thing to sync.")
-        if (isBackground && SyncClock.nowUtcMs() < rateLimitedUntilMs(context)) {
-            return SyncResult(
-                ok = false,
-                message = "Waiting for GitHub rate-limit cooldown.",
-                durationMs = SyncClock.monotonicMs() - started,
-            )
-        }
+            if (!scope.any) return failSync(prefs, accountIdx, started, "Pick at least one thing to sync.")
+            val utcNow = SyncClock.nowUtcMs()
+            if (isBackground &&
+                (utcNow < rateLimitedUntilMs(context) || GitHubTrafficGovernor.backgroundBackoffRemainingMs(prefs, utcNow) > 0L)
+            ) {
+                return SyncResult(
+                    ok = false,
+                    message = "Waiting for GitHub cooldown.",
+                    durationMs = SyncClock.monotonicMs() - started,
+                )
+            }
 
         val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)
             ?: return failSync(prefs, accountIdx, started, "Not signed in to GitHub.")
@@ -593,6 +618,22 @@ object GitHubSync {
             val lastQuickSig = prefs.getString("last_quick_sig_$accountIdx", null)
             if (bgDeltaFastPathEligible && quickSig.isNotBlank() && quickSig == lastQuickSig) {
                 return recordFastNoOp(prefs, accountIdx, started)
+            }
+
+            if (scope.plugins) {
+                val repairHost = activeHostActivity(activity)
+                if (repairMode || repairHost != null) {
+                    val (repairedCount, repairErrors) = AutoSync.suppressChanges {
+                        PluginRepoStore.repairBrokenAndDuplicatePlugins(
+                            activity = repairHost,
+                            context = context,
+                            remotePlugins = remote.mergedPayload?.plugins.orEmpty(),
+                            repairUnloaded = repairMode,
+                        )
+                    }
+                    counters.pluginsRepaired += repairedCount
+                    counters.errors += repairErrors
+                }
             }
 
             val localBefore = synchronized(SyncEngine.stateLock) {
@@ -752,10 +793,24 @@ object GitHubSync {
             if (pushOutcome.pushed) CloudNudge.sendAsync(user, accountIdx, devId)
 
             val localChanges = counters.totalLocalChanges
-            if (localChanges > 0 && !suppressUiRefresh) {
-                AutoSync.suppressChanges {
-                    activity?.runOnUiThread { SyncData.refreshApp() } ?: SyncData.refreshApp()
+            val pluginsChanged = (counters.pluginsInstalled + counters.pluginsDeleted + counters.pluginsRepaired) > 0
+            val reposChanged = (counters.reposAdded + counters.reposDeleted) > 0
+            val listsChanged = (
+                counters.historyAdded + counters.historyUpdated + counters.historyDeleted +
+                    counters.bookmarksAdded + counters.bookmarksUpdated + counters.bookmarksDeleted +
+                    counters.watchedAdded + counters.watchedDeleted + counters.progressUpdated
+                ) > 0
+            if ((pluginsChanged || reposChanged || listsChanged) && !suppressUiRefresh) {
+                val refreshUi = {
+                    AutoSync.suppressChanges {
+                        SyncData.refreshApp(
+                            refreshPlugins = pluginsChanged,
+                            refreshRepos = reposChanged,
+                            refreshBookmarksAndLibrary = listsChanged,
+                        )
+                    }
                 }
+                activity?.runOnUiThread(refreshUi) ?: refreshUi()
             }
             AutoSync.recordSuccess()
 
@@ -794,6 +849,9 @@ object GitHubSync {
                 progressUpdated = counters.progressUpdated,
                 pluginsDeleted = counters.pluginsDeleted,
                 reposDeleted = counters.reposDeleted,
+                settingsUpdated = counters.settingsUpdated,
+                settingsDeleted = counters.settingsDeleted,
+                pluginsRepaired = counters.pluginsRepaired,
                 pushed = pushOutcome.pushed,
             )
         } catch (e: Exception) {
@@ -804,6 +862,7 @@ object GitHubSync {
                 "Cloud sync failed: ${e.message ?: e.javaClass.simpleName}",
                 counters.errors.toList(),
             )
+        }
         }
     }
 
@@ -1010,11 +1069,18 @@ object GitHubSync {
         counters.errors += outcome.errors
 
         val ext = AutoSync.suppressChanges {
-            PluginRepoStore.applyRepoAndPluginChanges(context, plan, scope.plugins)
+            PluginRepoStore.applyRepoAndPluginChanges(
+                context = context,
+                plan = plan,
+                enabled = scope.plugins,
+                settingsEnabled = scope.pluginSettings,
+            )
         }
         counters.reposAdded += ext.reposAdded
         counters.reposDeleted += ext.reposDeleted
         counters.pluginsDeleted += ext.pluginsDeleted
+        counters.settingsUpdated += ext.settingsUpdated
+        counters.settingsDeleted += ext.settingsDeleted
         counters.errors += ext.errors
 
         if (scope.plugins && plan.pluginsToInstall.isNotEmpty() && hostActivity != null) {
@@ -1427,23 +1493,34 @@ object GitHubSync {
     ): SyncPayload {
         if (remotePayload == null) return mergedLocal
 
-        val activePluginTombs = (mergedLocal.pluginTombstones + remotePayload.pluginTombstones)
-            .groupBy { it.key }
-            .mapValues { (_, list) -> list.maxOf { it.time } }
+        val activePluginTombs = LinkedHashMap<String, Long>()
+        (mergedLocal.pluginTombstones + remotePayload.pluginTombstones).forEach { t ->
+            val canon = MergePlanner.canonicalPluginKey(t.key)
+            if (canon.isNotBlank()) activePluginTombs[canon] = maxOf(activePluginTombs[canon] ?: 0L, t.time)
+        }
         val activeRepoTombs = LinkedHashMap<String, Long>()
         (mergedLocal.repoTombstones + remotePayload.repoTombstones).forEach { t ->
             val canon = MergePlanner.canonicalRepoUrl(t.key)
             if (canon.isNotBlank()) activeRepoTombs[canon] = maxOf(activeRepoTombs[canon] ?: 0L, t.time)
         }
+        val activeSettingTombs = (mergedLocal.pluginSettingTombstones + remotePayload.pluginSettingTombstones)
+            .groupBy { it.key }
+            .mapValues { (_, list) -> list.maxOf { it.time } }
 
         val mergedPlugins = if (scope.plugins) {
-            val byName = mergedLocal.plugins.associateByTo(linkedMapOf()) { it.internalName }
+            val byName = linkedMapOf<String, PluginRecord>()
+            mergedLocal.plugins.forEach { lp ->
+                val canon = MergePlanner.canonicalPluginKey(lp.internalName)
+                if (canon.isNotBlank()) byName[canon] = lp
+            }
             remotePayload.plugins.forEach { rp ->
-                val tombTime = activePluginTombs[rp.internalName]
+                val canon = MergePlanner.canonicalPluginKey(rp.internalName)
+                if (canon.isBlank()) return@forEach
+                val tombTime = activePluginTombs[canon]
                 if (tombTime != null && tombTime >= rp.updatedAt) return@forEach
-                val mine = byName[rp.internalName]
+                val mine = byName[canon]
                 if (mine == null || rp.version > mine.version) {
-                    byName[rp.internalName] = rp
+                    byName[canon] = rp
                 }
             }
             byName.values.toList()
@@ -1484,11 +1561,27 @@ object GitHubSync {
             mergedRepoTimes = remotePayload.repoUpdatedAt
         }
 
+        val mergedSettings = if (scope.pluginSettings) {
+            val byKey = mergedLocal.pluginSettings.associateByTo(linkedMapOf()) { it.key }
+            remotePayload.pluginSettings.forEach { rs ->
+                val tombTime = activeSettingTombs[rs.key]
+                if (tombTime != null && tombTime >= rs.updatedAt) return@forEach
+                val mine = byKey[rs.key]
+                if (mine == null || rs.updatedAt > mine.updatedAt) {
+                    byKey[rs.key] = rs
+                }
+            }
+            byKey.values.toList()
+        } else {
+            remotePayload.pluginSettings
+        }
+
         if (scope == SyncScope.ALL) {
             return mergedLocal.copy(
                 plugins = mergedPlugins,
                 repos = mergedRepos,
                 repoUpdatedAt = mergedRepoTimes,
+                pluginSettings = mergedSettings,
             )
         }
 
@@ -1499,7 +1592,7 @@ object GitHubSync {
 
         return mergedLocal.copy(
             isNewDevice = history.isEmpty() && bookmarks.isEmpty() && mergedPlugins.isEmpty() &&
-                watchedEpisodes.isEmpty() && episodeProgress.isEmpty(),
+                watchedEpisodes.isEmpty() && episodeProgress.isEmpty() && mergedSettings.isEmpty(),
             historyCount = if (scope.history) mergedLocal.historyCount else remotePayload.historyCount,
             newestHistoryTime = if (scope.history) mergedLocal.newestHistoryTime else remotePayload.newestHistoryTime,
             history = history,
@@ -1517,21 +1610,28 @@ object GitHubSync {
             pluginTombstones = if (scope.plugins) mergedLocal.pluginTombstones else remotePayload.pluginTombstones,
             repoTombstones = if (scope.plugins) mergedLocal.repoTombstones else remotePayload.repoTombstones,
             repoUpdatedAt = mergedRepoTimes,
+            pluginSettings = mergedSettings,
+            pluginSettingTombstones = if (scope.pluginSettings) {
+                mergedLocal.pluginSettingTombstones
+            } else {
+                remotePayload.pluginSettingTombstones
+            },
         )
     }
 
     private fun hasNoDeltaData(p: SyncPayload): Boolean =
         p.history.isEmpty() && p.bookmarks.isEmpty() && p.plugins.isEmpty() && p.repos.isEmpty() &&
-            p.watchedEpisodes.isEmpty() && p.episodeProgress.isEmpty() &&
+            p.watchedEpisodes.isEmpty() && p.episodeProgress.isEmpty() && p.pluginSettings.isEmpty() &&
             p.historyTombstones.isEmpty() && p.bookmarkTombstones.isEmpty() &&
             p.watchedTombstones.isEmpty() && p.pluginTombstones.isEmpty() &&
-            p.repoTombstones.isEmpty()
+            p.repoTombstones.isEmpty() && p.pluginSettingTombstones.isEmpty()
 
     private fun dataRowCount(p: SyncPayload): Int =
         p.history.size + p.bookmarks.size + p.plugins.size + p.repos.size +
-            p.watchedEpisodes.size + p.episodeProgress.size +
+            p.watchedEpisodes.size + p.episodeProgress.size + p.pluginSettings.size +
             p.historyTombstones.size + p.bookmarkTombstones.size +
-            p.watchedTombstones.size + p.pluginTombstones.size + p.repoTombstones.size
+            p.watchedTombstones.size + p.pluginTombstones.size + p.repoTombstones.size +
+            p.pluginSettingTombstones.size
 
     /**
      * Retires pre-offline relics when a device reconnects after longer than the 180-day tombstone GC

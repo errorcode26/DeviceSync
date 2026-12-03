@@ -505,6 +505,10 @@ internal class SyncUiController(
         state.value = state.value.copy(scope = state.value.scope.copy(plugins = value))
     }
 
+    fun setPluginSettings(value: Boolean) {
+        state.value = state.value.copy(scope = state.value.scope.copy(pluginSettings = value))
+    }
+
     fun setHistory(value: Boolean) {
         state.value = state.value.copy(scope = state.value.scope.copy(history = value))
     }

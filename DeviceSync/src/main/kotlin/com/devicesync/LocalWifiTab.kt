@@ -334,6 +334,7 @@ private fun WifiConnectedContent(
                 scope = state.scope,
                 enabled = !state.syncing,
                 onPlugins = controller::setPlugins,
+                onPluginSettings = controller::setPluginSettings,
                 onHistory = controller::setHistory,
                 onBookmarks = controller::setBookmarks,
             )
