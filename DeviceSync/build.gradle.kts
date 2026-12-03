@@ -16,7 +16,7 @@ val githubClientId = (
 val escapedClientId = githubClientId.replace("\\", "\\\\").replace("\"", "\\\"")
 
 // Integer version. Bump on every change that must reach a device.
-version = 25
+version = 26
 
 android {
     namespace = "com.devicesync"

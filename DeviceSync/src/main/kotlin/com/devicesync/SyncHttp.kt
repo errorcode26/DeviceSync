@@ -11,7 +11,9 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.security.cert.CertificateException
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -101,8 +103,12 @@ object SyncHttp {
         extraHeaders: Map<String, String> = emptyMap(),
     ): HttpResult {
         var connection: HttpURLConnection? = null
+        val sendMono = SyncClock.monotonicMs()
+        var parsedHost: String? = null
         return try {
-            connection = URL(url).openConnection() as HttpURLConnection
+            val parsedUrl = URL(url)
+            parsedHost = parsedUrl.host
+            connection = parsedUrl.openConnection() as HttpURLConnection
             connection.connectTimeout = 5_000
             connection.readTimeout = timeoutMs
             connection.requestMethod = method
@@ -116,6 +122,15 @@ object SyncHttp {
             }
 
             val code = connection.responseCode
+            val recvMono = SyncClock.monotonicMs()
+            calibrateClockFromResponse(
+                host = parsedHost,
+                dateHeader = connection.getHeaderField("Date"),
+                ageHeader = connection.getHeaderField("Age"),
+                sendMono = sendMono,
+                recvMono = recvMono,
+            )
+
             val stream: InputStream? =
                 if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() }
@@ -130,7 +145,7 @@ object SyncHttp {
                 oauthScopes = connection.getHeaderField("X-OAuth-Scopes")?.trim(),
             )
         } catch (t: Throwable) {
-            HttpResult(code = 0, body = null, error = describe(t, timeoutMs))
+            HttpResult(code = 0, body = null, error = describe(t, timeoutMs, parsedHost))
         } finally {
             connection?.disconnect()
         }
@@ -146,10 +161,13 @@ object SyncHttp {
         timeoutMs: Int,
     ): HttpResult {
         var sock: Socket? = null
+        val sendMono = SyncClock.monotonicMs()
+        var parsedHost: String? = null
         return try {
             val parsed = URL(url)
             val isHttps = parsed.protocol.equals("https", ignoreCase = true)
             val host = parsed.host
+            parsedHost = host
             val port = if (parsed.port > 0) parsed.port else if (isHttps) 443 else 80
             val hostHeader = if (parsed.port > 0) "$host:${parsed.port}" else host
             val requestTarget = parsed.file.ifEmpty { "/" }
@@ -204,6 +222,14 @@ object SyncHttp {
                     headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
                 }
             }
+            val recvMono = SyncClock.monotonicMs()
+            calibrateClockFromResponse(
+                host = host,
+                dateHeader = headers["date"],
+                ageHeader = headers["age"],
+                sendMono = sendMono,
+                recvMono = recvMono,
+            )
 
             val bodyBytes = readHttpBody(input, code, headers)
             val text = bodyBytes.toString(Charsets.UTF_8)
@@ -218,7 +244,7 @@ object SyncHttp {
                 oauthScopes = headers["x-oauth-scopes"],
             )
         } catch (t: Throwable) {
-            HttpResult(code = 0, body = null, error = describe(t, timeoutMs))
+            HttpResult(code = 0, body = null, error = describe(t, timeoutMs, parsedHost))
         } finally {
             runCatching { sock?.close() }
         }
@@ -312,12 +338,24 @@ object SyncHttp {
         )
     }
 
+    private fun calibrateClockFromResponse(
+        host: String?,
+        dateHeader: String?,
+        ageHeader: String?,
+        sendMono: Long,
+        recvMono: Long,
+    ) {
+        if (!SyncClock.isTrustedReferenceHost(host) || dateHeader.isNullOrBlank()) return
+        val prefs = runCatching { DeviceSyncPlugin.appContext?.let { GitHubAuth.prefs(it) } }.getOrNull()
+        SyncClock.updateFromHttpResponse(host, dateHeader, ageHeader, sendMono, recvMono, prefs)
+    }
+
     private fun parseRetryDelayMs(
         retryAfterHeader: String?,
         remainingHeader: String?,
         resetHeader: String?,
         code: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = SyncClock.nowUtcMs(),
     ): Long {
         if (code != 403 && code != 429) return 0L
         val retryAfterSec = retryAfterHeader?.trim()?.toLongOrNull()
@@ -333,10 +371,21 @@ object SyncHttp {
         return 0L
     }
 
-    private fun describe(t: Throwable, timeoutMs: Int): String = when (t) {
-        is SocketTimeoutException -> "The other device did not answer within ${timeoutMs / 1000}s."
-        is ConnectException -> "Could not connect. Is the other device still on this network?"
-        is UnknownHostException -> "That address could not be found."
-        else -> "Network error: ${t.message ?: t.javaClass.simpleName}"
+    private fun describe(t: Throwable, timeoutMs: Int, host: String? = null): String {
+        if ((t is SSLHandshakeException || t is CertificateException || t.cause is CertificateException) &&
+            System.currentTimeMillis() < SyncClock.MIN_SANE_EPOCH_MS
+        ) {
+            if (SyncClock.isTrustedReferenceHost(host)) {
+                val prefs = runCatching { DeviceSyncPlugin.appContext?.let { GitHubAuth.prefs(it) } }.getOrNull()
+                SyncClock.tryEmergencySntpCalibration(prefs)
+            }
+            return "Device date & time appear wrong (before 2025), breaking HTTPS certificates. Fix device time in Android settings."
+        }
+        return when (t) {
+            is SocketTimeoutException -> "The other device did not answer within ${timeoutMs / 1000}s."
+            is ConnectException -> "Could not connect. Is the other device still on this network?"
+            is UnknownHostException -> "That address could not be found."
+            else -> "Network error: ${t.message ?: t.javaClass.simpleName}"
+        }
     }
 }

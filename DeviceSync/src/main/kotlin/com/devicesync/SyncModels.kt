@@ -91,7 +91,7 @@ data class DeviceRecord(
             selfDeviceId: String? = null,
             excludeIds: Set<String> = emptySet(),
             resetLegacy: Boolean = false,
-            now: Long = System.currentTimeMillis(),
+            now: Long = SyncClock.nowUtcMs(),
         ): List<DeviceRecord> {
             val byId = devices
                 .filter { it.deviceId.isNotBlank() && it.deviceId !in excludeIds }
@@ -129,7 +129,7 @@ data class DeviceRecord(
         fun displayList(
             devices: List<DeviceRecord>,
             selfDeviceId: String?,
-            now: Long = System.currentTimeMillis(),
+            now: Long = SyncClock.nowUtcMs(),
         ): List<DeviceDisplayItem> {
             val normalized = normalizeDevices(devices, selfDeviceId = selfDeviceId, now = now)
             if (normalized.isEmpty()) return emptyList()
@@ -247,7 +247,7 @@ data class SyncPreview(
     val localIsNew: Boolean get() = local.isNew
 
     /** Concise status verdict answering what was found, which side is newer, and what gets updated. */
-    fun verdict(remoteLabel: String = peerName, now: Long = System.currentTimeMillis()): SyncVerdict {
+    fun verdict(remoteLabel: String = peerName, now: Long = SyncClock.nowUtcMs()): SyncVerdict {
         val mineTime = maxOf(localNewestHistory, localNewestBookmark)
         val theirsTime = maxOf(peerNewestHistory, peerNewestBookmark)
         val peerDesc = peer.describe()
@@ -322,7 +322,7 @@ data class SyncPreview(
         else -> "Both devices merge. Nothing here is replaced unless the other copy is newer."
     }
 
-    fun detailLines(now: Long = System.currentTimeMillis()): List<String> = buildList {
+    fun detailLines(now: Long = SyncClock.nowUtcMs()): List<String> = buildList {
         add("This device: ${local.describe()}")
         add("Other device: ${peer.describe()}")
         if (!accountsMatch) {
@@ -371,7 +371,7 @@ data class SyncPreview(
                 .sortedByDescending { it.lastSeenAt },
         )
 
-        fun relative(time: Long, now: Long = System.currentTimeMillis()): String {
+        fun relative(time: Long, now: Long = SyncClock.nowUtcMs()): String {
             if (time <= 0L) return "never"
             val delta = (now - time).coerceAtLeast(0L)
             val minutes = delta / 60_000
@@ -415,6 +415,8 @@ data class SyncPayload(
     val repoTombstones: List<KeyTombstone> = emptyList(),
     val repoUpdatedAt: Map<String, Long> = emptyMap(),
     val dbEpoch: Long = 0L,
+    val hlcTime: Long = 0L,
+    val hlcLogical: Int = 0,
 ) {
     /** Merges known device heartbeats cleanly and prunes legacy ghost duplicates. */
     fun withMergedDevice(
@@ -422,7 +424,7 @@ data class SyncPayload(
         remoteDevices: List<DeviceRecord> = emptyList(),
         excludeIds: Set<String> = emptySet(),
         resetLegacy: Boolean = false,
-        now: Long = System.currentTimeMillis(),
+        now: Long = SyncClock.nowUtcMs(),
     ): SyncPayload {
         val combined = knownDevices + remoteDevices + localDevice
         return copy(
@@ -487,6 +489,7 @@ data class SyncResult(
     val pluginsDeleted: Int = 0,
     val reposDeleted: Int = 0,
     val pushed: Boolean = false,
+    val resetDetected: Boolean = false,
 ) {
     val localChangeCount: Int
         get() = historyAdded + historyUpdated + historyDeleted +

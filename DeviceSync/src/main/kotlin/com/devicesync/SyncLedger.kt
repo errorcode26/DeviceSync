@@ -23,10 +23,13 @@ class SyncLedger(
         private const val KEY_BOOKMARKS = "known_bookmarks"
         private const val KEY_HISTORY_TIMES = "known_history_times"
         private const val KEY_BOOKMARK_TIMES = "known_bookmark_times"
+        private const val KEY_RAW_HISTORY_TIMES = "raw_history_times"
+        private const val KEY_RAW_BOOKMARK_TIMES = "raw_bookmark_times"
         private const val KEY_WATCHED_TIMES = "known_watched_times"
         private const val KEY_HISTORY_TOMBSTONES = "history_tombstones"
         private const val KEY_BOOKMARK_TOMBSTONES = "bookmark_tombstones"
         private const val KEY_WATCHED_TOMBSTONES = "watched_tombstones"
+        private const val KEY_APPLY_IN_PROGRESS = "apply_in_progress"
         private const val KEY_PLUGINS_INIT = "global_plugins_initialized"
         private const val KEY_REPOS_INIT = "global_repos_initialized"
         private const val KEY_PLUGIN_TIMES = "global_known_plugins"
@@ -59,6 +62,10 @@ class SyncLedger(
 
     fun bookmarkTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_BOOKMARK_TIMES), minTime = 0L)
 
+    fun rawHistoryTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_RAW_HISTORY_TIMES), minTime = 0L)
+
+    fun rawBookmarkTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_RAW_BOOKMARK_TIMES), minTime = 0L)
+
     fun setHistoryTimes(times: Map<Int, Long>) {
         writeIdTimeMap(key(KEY_HISTORY_TIMES), times)
     }
@@ -66,6 +73,24 @@ class SyncLedger(
     fun setBookmarkTimes(times: Map<Int, Long>) {
         writeIdTimeMap(key(KEY_BOOKMARK_TIMES), times)
     }
+
+    fun setRawHistoryTimes(times: Map<Int, Long>) {
+        writeIdTimeMap(key(KEY_RAW_HISTORY_TIMES), times)
+    }
+
+    fun setRawBookmarkTimes(times: Map<Int, Long>) {
+        writeIdTimeMap(key(KEY_RAW_BOOKMARK_TIMES), times)
+    }
+
+    fun markApplyInProgress() {
+        prefs.edit().putBoolean(key(KEY_APPLY_IN_PROGRESS), true).apply()
+    }
+
+    fun clearApplyInProgress() {
+        prefs.edit().remove(key(KEY_APPLY_IN_PROGRESS)).apply()
+    }
+
+    fun wasApplyInterrupted(): Boolean = prefs.getBoolean(key(KEY_APPLY_IN_PROGRESS), false)
 
     fun watchedTimes(): Map<Int, Long> = readIdTimeMap(key(KEY_WATCHED_TIMES), minTime = 0L)
 
@@ -118,7 +143,7 @@ class SyncLedger(
     private fun removeTombstones(prefKey: String, ids: Collection<Int>) {
         if (ids.isEmpty()) return
         val toRemove = ids.toSet()
-        val remaining = readIdTimeMap(prefKey, minTime = System.currentTimeMillis() - TOMBSTONE_TTL_MS)
+        val remaining = readIdTimeMap(prefKey, minTime = SyncClock.nowUtcMs() - TOMBSTONE_TTL_MS)
             .filterKeys { it !in toRemove }
         writeIdTimeMap(prefKey, remaining)
     }
@@ -130,10 +155,17 @@ class SyncLedger(
             .apply()
     }
 
-    fun commitWithTimes(historyTimes: Map<Int, Long>, bookmarkTimes: Map<Int, Long>) {
+    fun commitWithTimes(
+        historyTimes: Map<Int, Long>,
+        bookmarkTimes: Map<Int, Long>,
+        rawHistoryTimes: Map<Int, Long> = historyTimes,
+        rawBookmarkTimes: Map<Int, Long> = bookmarkTimes,
+    ) {
         commit(historyTimes.keys, bookmarkTimes.keys)
         setHistoryTimes(historyTimes)
         setBookmarkTimes(bookmarkTimes)
+        setRawHistoryTimes(rawHistoryTimes)
+        setRawBookmarkTimes(rawBookmarkTimes)
     }
 
     // Plugins and repositories belong to the CloudStream install globally, not to one profile.
@@ -182,7 +214,7 @@ class SyncLedger(
     }
 
     /** Sweeps tombstones past the 180-day TTL from disk even when no new tombstones arrive. */
-    fun pruneExpiredTombstones(now: Long = System.currentTimeMillis()) {
+    fun pruneExpiredTombstones(now: Long = SyncClock.nowUtcMs()) {
         val cutoff = now - TOMBSTONE_TTL_MS
         listOf(key(KEY_HISTORY_TOMBSTONES), key(KEY_BOOKMARK_TOMBSTONES), key(KEY_WATCHED_TOMBSTONES)).forEach { prefKey ->
             val raw = prefs.getString(prefKey, "") ?: return@forEach
@@ -209,10 +241,13 @@ class SyncLedger(
             .remove(key(KEY_BOOKMARKS))
             .remove(key(KEY_HISTORY_TIMES))
             .remove(key(KEY_BOOKMARK_TIMES))
+            .remove(key(KEY_RAW_HISTORY_TIMES))
+            .remove(key(KEY_RAW_BOOKMARK_TIMES))
             .remove(key(KEY_WATCHED_TIMES))
             .remove(key(KEY_HISTORY_TOMBSTONES))
             .remove(key(KEY_BOOKMARK_TOMBSTONES))
             .remove(key(KEY_WATCHED_TOMBSTONES))
+            .remove(key(KEY_APPLY_IN_PROGRESS))
             .apply()
     }
 
@@ -222,14 +257,14 @@ class SyncLedger(
     }
 
     private fun readTombstones(prefKey: String): List<Tombstone> {
-        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        val cutoff = SyncClock.nowUtcMs() - TOMBSTONE_TTL_MS
         return readIdTimeMap(prefKey, cutoff).entries.map { Tombstone(it.key, it.value) }
     }
 
     private fun storeTombstones(prefKey: String, incoming: Collection<Tombstone>) {
         if (incoming.isEmpty()) return
 
-        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        val cutoff = SyncClock.nowUtcMs() - TOMBSTONE_TTL_MS
         val merged = readIdTimeMap(prefKey, cutoff).toMutableMap()
         incoming.forEach { tomb ->
             merged[tomb.id] = maxOf(merged[tomb.id] ?: 0L, tomb.time)
@@ -255,13 +290,13 @@ class SyncLedger(
     }
 
     private fun readKeyTombstones(prefKey: String): List<KeyTombstone> {
-        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        val cutoff = SyncClock.nowUtcMs() - TOMBSTONE_TTL_MS
         return readStringTimeMap(prefKey, cutoff).entries.map { KeyTombstone(it.key, it.value) }
     }
 
     private fun storeKeyTombstones(prefKey: String, incoming: Collection<KeyTombstone>) {
         if (incoming.isEmpty()) return
-        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        val cutoff = SyncClock.nowUtcMs() - TOMBSTONE_TTL_MS
         val merged = readStringTimeMap(prefKey, cutoff).toMutableMap()
         incoming.forEach { tomb ->
             if (tomb.key.isNotBlank()) {
@@ -274,7 +309,7 @@ class SyncLedger(
     private fun removeKeyTombstones(prefKey: String, keys: Collection<String>) {
         if (keys.isEmpty()) return
         val toRemove = keys.toSet()
-        val remaining = readStringTimeMap(prefKey, minTime = System.currentTimeMillis() - TOMBSTONE_TTL_MS)
+        val remaining = readStringTimeMap(prefKey, minTime = SyncClock.nowUtcMs() - TOMBSTONE_TTL_MS)
             .filterKeys { it !in toRemove }
         writeStringTimeMap(prefKey, remaining)
     }

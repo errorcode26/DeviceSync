@@ -997,6 +997,134 @@ class SyncCloudTest {
         }
     }
 
+    @Test
+    fun `resetCloudDatabase aborts on concurrent push and reconcile blocks legacy ghosts and clears multi-profile caches`() {
+        val ctx = InMemoryTestContext()
+        val prefs = GitHubAuth.prefs(ctx)
+        prefs.edit().putString(GitHubAuth.KEY_REPO_BRANCH, "main").apply()
+
+        var resetHeadReads = 0
+        var patchCalled = false
+        var sentinelResetAt = 5_000_000_000_000L // valid test timestamp > 0
+        val server = ServerSocket(0)
+        val running = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val raw = readRawHttpRequest(s.getInputStream())
+                    val firstLine = raw.lineSequence().firstOrNull().orEmpty()
+                    val parts = firstLine.split(' ')
+                    val method = parts.getOrElse(0) { "" }
+                    val path = parts.getOrElse(1) { "" }
+                    val respBody = when {
+                        method == "GET" && path == "/repos/a/b/git/ref/heads/main" -> {
+                            resetHeadReads++
+                            val sha = if (resetHeadReads == 1) "headBefore" else "headConcurrent"
+                            """{"object":{"sha":"$sha"}}"""
+                        }
+                        method == "POST" && path == "/repos/a/b/git/trees" -> """{"sha":"treeReset1"}"""
+                        method == "POST" && path == "/repos/a/b/git/commits" -> """{"sha":"commitReset1"}"""
+                        method == "PATCH" && path == "/repos/a/b/git/refs/heads/main" -> {
+                            patchCalled = true
+                            """{"object":{"sha":"commitReset1"}}"""
+                        }
+                        method == "GET" && path == "/repos/a/b/contents/${GitHubAuth.RESET_SENTINEL_PATH}" -> {
+                            val sentinelJson = """{"resetAt":$sentinelResetAt,"device":"LivingRoomTV"}"""
+                            val b64 = Base64Codec.encode(sentinelJson.toByteArray(Charsets.UTF_8))
+                            """{"content":"$b64"}"""
+                        }
+                        else -> "{}"
+                    }
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${respBody.length}\r\nConnection: close\r\n\r\n$respBody"
+                    s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+
+            // 1. Concurrent push during Reset Cloud DB aborts without force-moving the branch.
+            val concurrentReset = GitHubRepoStore.resetCloudDatabase(
+                context = ctx,
+                token = "tok",
+                repoFullName = "a/b",
+                deviceName = "Phone",
+                resetAtMs = sentinelResetAt,
+                apiBaseUrl = base,
+            )
+            assertTrue(concurrentReset.isFailure)
+            assertFalse(patchCalled)
+
+            // 2. Multi-profile prior sync: active profile 0 never synced, profile 1 did.
+            //    Reconcile sees sync_reset.json, pauses auto-sync, and wipes caches across all profiles.
+            val ledger0 = SyncLedger(ctx, account = "0")
+            val ledger1 = SyncLedger(ctx, account = "1")
+            ledger1.commitWithTimes(mapOf(42 to 100L), emptyMap())
+            prefs.edit()
+                .putLong("last_sync_at_1", 100L)
+                .putString("etag_1", "\"e1\"")
+                .putString("last_local_digest_1", "d1")
+                .putBoolean(GitHubAuth.KEY_AUTO_SYNC, true)
+                .apply()
+
+            val emptyRemote = GitHubRepoStore.DeviceStoreSnapshot(
+                mergedPayload = null,
+                basePayload = null,
+                selfDelta = null,
+                peerDeltas = emptyList(),
+                baseSha = null,
+                selfSha = null,
+                deltaFiles = emptyMap(),
+                notModified = false,
+                corrupted = false,
+                legacyMigrated = false,
+                legacyFileExists = false,
+            )
+            val resetMsg = GitHubSync.reconcileRemoteResetOrEpoch(ctx, prefs, "tok", "a/b", 0, ledger0, emptyRemote, base)
+            assertNotNull(resetMsg)
+            assertFalse(prefs.getBoolean(GitHubAuth.KEY_AUTO_SYNC, true))
+            assertNull(prefs.getString("etag_1", null))
+            assertNull(prefs.getString("last_local_digest_1", null))
+            assertTrue(ledger1.knownHistory().isEmpty())
+
+            // 3. Legacy 0L-epoch upload over an active reset sentinel is blocked rather than merged.
+            prefs.edit().putBoolean(GitHubAuth.KEY_AUTO_SYNC, true).apply()
+            val ghostRemote = emptyRemote.copy(
+                mergedPayload = SyncPayload(device = "OldTV", dbEpoch = 0L),
+                baseSha = "shaGhost",
+            )
+            val ghostMsg = GitHubSync.reconcileRemoteResetOrEpoch(ctx, prefs, "tok", "a/b", 0, ledger0, ghostRemote, base)
+            assertNotNull(ghostMsg)
+            assertTrue(ghostMsg!!.contains("Older pre-reset device", ignoreCase = true))
+            assertFalse(prefs.getBoolean(GitHubAuth.KEY_AUTO_SYNC, true))
+
+            // 4. Newer re-seeded dbEpoch clears ledgers AND caches on ALL profiles (not just active accountIdx=0).
+            val reseedEpoch = sentinelResetAt + 10_000L
+            prefs.edit()
+                .putString("etag_0", "\"e0\"")
+                .putString("etag_1", "\"e1\"")
+                .putString("last_local_digest_1", "digest1")
+                .apply()
+            ledger1.commitWithTimes(mapOf(99 to 200L), emptyMap())
+            val reseededRemote = emptyRemote.copy(
+                mergedPayload = SyncPayload(device = "Phone", dbEpoch = reseedEpoch),
+                baseSha = "shaNew",
+            )
+            val reseedMsg = GitHubSync.reconcileRemoteResetOrEpoch(ctx, prefs, "tok", "a/b", 0, ledger0, reseededRemote, base)
+            assertNull(reseedMsg)
+            assertEquals(reseedEpoch, prefs.getLong(GitHubAuth.KEY_DB_EPOCH, 0L))
+            assertNull(prefs.getString("etag_0", null))
+            assertNull(prefs.getString("etag_1", null))
+            assertNull(prefs.getString("last_local_digest_1", null))
+            assertTrue(ledger1.knownHistory().isEmpty())
+        } finally {
+            server.close()
+            running.join(1_000)
+        }
+    }
+
     private fun readRawHttpRequest(input: java.io.InputStream): String {
         val bis = BufferedInputStream(input)
         val headerBuf = ByteArrayOutputStream()

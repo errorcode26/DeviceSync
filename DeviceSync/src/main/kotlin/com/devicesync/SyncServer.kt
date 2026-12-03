@@ -212,10 +212,12 @@ class SyncServer(
             when {
                 request.method == "GET" && request.path == "/sync/manifest" -> {
                     val ctx = context ?: return SyncProtocol.response(500, "text/plain", "No context")
+                    val prefs = GitHubAuth.prefs(ctx)
+                    SyncClock.restoreFromPrefs(prefs)
                     val ledger = SyncLedger(ctx)
                     val manifest = synchronized(SyncEngine.stateLock) {
                         SyncEngine.prepareLocal(ledger)
-                        SyncData.manifest(deviceName, ledger)
+                        SyncEngine.stampLocalHlc(SyncData.manifest(deviceName, ledger), prefs)
                     }
                     SyncProtocol.response(200, "text/plain", SyncWire.encode(manifest))
                 }

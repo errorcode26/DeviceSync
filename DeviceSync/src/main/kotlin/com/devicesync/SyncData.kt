@@ -69,7 +69,7 @@ object SyncData {
 
     fun watchedEpisodeIdsOrNull(): Set<Int>? {
         val folder = "${DataStoreHelper.currentAccount}/$VIDEO_WATCH_STATE"
-        val keys = CloudStreamApp.getKeys(folder) ?: return emptySet()
+        val keys = CloudStreamApp.getKeys(folder) ?: return null
         return keys.mapNotNull { key ->
             val id = key.removePrefix("$folder/").toIntOrNull() ?: return@mapNotNull null
             if (id != 0 && DataStoreHelper.getVideoWatchState(id) == VideoWatchState.Watched) id else null
@@ -104,10 +104,36 @@ object SyncData {
         "${DataStoreHelper.selectedKeyIndex}:${histMap.size}:${bmkMap.size}:${watIds.size}:${plugins.size}:$pluginVersionSum:$pluginNameSum:$repoCount:$repoSum:$posCount:$nht:$nbt:$histSum:$bmkSum"
     }.getOrElse { "" }
 
-    fun snapshot(scope: SyncScope, deviceName: String, ledger: SyncLedger): SyncPayload {
+    fun snapshot(
+        scope: SyncScope,
+        deviceName: String,
+        ledger: SyncLedger,
+        hlc: HlcTimestamp? = null,
+    ): SyncPayload {
         val inv = inventory()
-        val history = if (scope.history) readHistory() else emptyList()
-        val bookmarks = if (scope.bookmarks) readBookmarks() else emptyList()
+        val rawHist = if (scope.history) readHistory() else emptyList()
+        val rawBmk = if (scope.bookmarks) readBookmarks() else emptyList()
+        val calHistTimes = if (scope.history) ledger.historyTimes() else emptyMap()
+        val rawHistMap = if (scope.history) ledger.rawHistoryTimes() else emptyMap()
+        val calBmkTimes = if (scope.bookmarks) ledger.bookmarkTimes() else emptyMap()
+        val rawBmkMap = if (scope.bookmarks) ledger.rawBookmarkTimes() else emptyMap()
+
+        val history = rawHist.map { row ->
+            val calibrated = SyncClock.translateWallTimestamp(
+                rawLocalTs = row.updateTime,
+                lastSeenRawTs = rawHistMap[row.parentId] ?: 0L,
+                lastTranslatedUtcTs = calHistTimes[row.parentId] ?: 0L,
+            )
+            if (calibrated != row.updateTime) row.copy(updateTime = calibrated) else row
+        }
+        val bookmarks = rawBmk.map { row ->
+            val calibrated = SyncClock.translateWallTimestamp(
+                rawLocalTs = row.bookmarkedTime,
+                lastSeenRawTs = rawBmkMap[row.id] ?: 0L,
+                lastTranslatedUtcTs = calBmkTimes[row.id] ?: 0L,
+            )
+            if (calibrated != row.bookmarkedTime) row.copy(bookmarkedTime = calibrated) else row
+        }
         val episodeProgress = if (scope.history) readEpisodeProgress() else emptyList()
         return SyncPayload(
             device = deviceName,
@@ -131,6 +157,8 @@ object SyncData {
             pluginTombstones = if (scope.plugins) ledger.pluginTombstones() else emptyList(),
             repoTombstones = if (scope.plugins) ledger.repoTombstones() else emptyList(),
             repoUpdatedAt = if (scope.plugins) ledger.repoTimes() else emptyMap(),
+            hlcTime = hlc?.physicalMs ?: 0L,
+            hlcLogical = hlc?.logical ?: 0,
         )
     }
 
@@ -190,7 +218,7 @@ object SyncData {
                         type = type,
                         name = row.name,
                         poster = row.poster,
-                        cacheTime = System.currentTimeMillis(),
+                        cacheTime = SyncClock.nowUtcMs(),
                         id = row.parentId,
                     ),
                 )
@@ -390,7 +418,7 @@ object SyncData {
 
     private fun readWatchedEpisodes(ledger: SyncLedger): List<WatchedEpisodeRecord> {
         val times = ledger.watchedTimes()
-        val now = System.currentTimeMillis()
+        val now = SyncClock.nowUtcMs()
         return watchedEpisodeIds().sorted().map { id ->
             WatchedEpisodeRecord(id = id, updatedAt = times[id] ?: now)
         }

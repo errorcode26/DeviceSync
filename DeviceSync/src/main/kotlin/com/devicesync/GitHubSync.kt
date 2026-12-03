@@ -236,7 +236,7 @@ object GitHubSync {
         scope: SyncScope,
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): SyncResult = synchronized(syncLock) {
-        val started = System.currentTimeMillis()
+        val started = SyncClock.monotonicMs()
         val profiles = localProfiles(context)
         if (profiles.size <= 1) {
             return syncNow(
@@ -282,6 +282,12 @@ object GitHubSync {
                             onProgress("${prof.name}: $msg", frac)
                         },
                     )
+                    if (res.resetDetected) {
+                        return@synchronized res.copy(
+                            durationMs = SyncClock.monotonicMs() - started,
+                            resetDetected = true,
+                        )
+                    }
                     totalHistAdd += res.historyAdded
                     totalHistUpd += res.historyUpdated
                     totalHistDel += res.historyDeleted
@@ -319,7 +325,7 @@ object GitHubSync {
         return SyncResult(
             ok = errors.isEmpty() || okCount > 0,
             message = "Synced ${profiles.size} profiles (${profiles.joinToString(", ") { it.name }}).",
-            durationMs = System.currentTimeMillis() - started,
+            durationMs = SyncClock.monotonicMs() - started,
             historyAdded = totalHistAdd,
             historyUpdated = totalHistUpd,
             historyDeleted = totalHistDel,
@@ -414,26 +420,26 @@ object GitHubSync {
 
     fun resetCloudDatabase(context: Context): Result<String> = synchronized(syncLock) {
         val prefs = GitHubAuth.prefs(context)
+        SyncClock.restoreFromPrefs(prefs)
         val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)
             ?: return@synchronized Result.failure(IllegalStateException("Not signed in to GitHub."))
         val user = prefs.getString(GitHubAuth.KEY_USER, null)
             ?: return@synchronized Result.failure(IllegalStateException("Missing GitHub username."))
         val repo = GitHubRepoStore.ensurePrivateRepo(context, token, user, allowCached = false)
             .getOrElse { return@synchronized Result.failure(it) }
-        val resetAt = System.currentTimeMillis()
+        val resetAt = SyncClock.tick(prefs).physicalMs
         GitHubRepoStore.resetCloudDatabase(context, token, repo, deviceName(context), resetAtMs = resetAt)
             .getOrElse { return@synchronized Result.failure(it) }
 
-        synchronized(SyncEngine.stateLock) {
-            SyncLedger(context).clearAll()
-            GitHubRepoStore.clearAllCaches(context)
-            prefs.edit()
-                .putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, resetAt)
-                .putLong(GitHubAuth.KEY_DB_EPOCH, resetAt)
-                .putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
-                .putBoolean(GitHubAuth.KEY_AUTO_SYNC, false)
-                .apply()
-        }
+        applyResetState(
+            context = context,
+            prefs = prefs,
+            ledger = SyncLedger(context),
+            resetEpoch = resetAt,
+            dbEpoch = resetAt,
+            clearLedgers = true,
+            pauseAutoSync = true,
+        )
         Result.success("Cloud database cleared & history reset. Auto-sync paused so this device won't re-upload automatically.")
     }
 
@@ -495,6 +501,7 @@ object GitHubSync {
         val finalOutgoingDigest: String,
         val latestRemotePayload: SyncPayload? = null,
         val error: String? = null,
+        val resetDetected: Boolean = false,
     )
 
     fun syncNow(
@@ -507,17 +514,18 @@ object GitHubSync {
         suppressUiRefresh: Boolean = false,
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): SyncResult = synchronized(syncLock) {
-        val started = System.currentTimeMillis()
+        val started = SyncClock.monotonicMs()
         val prefs = GitHubAuth.prefs(context)
+        SyncClock.restoreFromPrefs(prefs)
         val accountIdx = DataStoreHelper.selectedKeyIndex
         val counters = SyncCounters()
 
         if (!scope.any) return failSync(prefs, accountIdx, started, "Pick at least one thing to sync.")
-        if (isBackground && System.currentTimeMillis() < rateLimitedUntilMs(context)) {
+        if (isBackground && SyncClock.nowUtcMs() < rateLimitedUntilMs(context)) {
             return SyncResult(
                 ok = false,
                 message = "Waiting for GitHub rate-limit cooldown.",
-                durationMs = System.currentTimeMillis() - started,
+                durationMs = SyncClock.monotonicMs() - started,
             )
         }
 
@@ -558,8 +566,12 @@ object GitHubSync {
                     .getOrElse { return failSync(prefs, accountIdx, started, it.message ?: "Could not access private repo.") }
             }
 
+            remote.mergedPayload?.let { mp ->
+                if (mp.hlcTime > 0L) SyncClock.receive(mp.hlcTime, mp.hlcLogical, prefs)
+            }
+
             reconcileRemoteResetOrEpoch(context, prefs, token, repo, accountIdx, ledger, remote)?.let { resetMsg ->
-                return failSync(prefs, accountIdx, started, resetMsg)
+                return failSync(prefs, accountIdx, started, resetMsg, resetDetected = true)
             }
 
             val remoteDevices = remote.mergedPayload?.knownDevices.orEmpty()
@@ -642,12 +654,13 @@ object GitHubSync {
 
             val activeDbEpoch = prefs.getLong(GitHubAuth.KEY_DB_EPOCH, 0L)
             val localAfterDigest = contentDigest(mergedLocal)
+            val outgoingHlc = SyncClock.tick(prefs)
             val localDevice = DeviceRecord(
                 deviceId = devId,
                 deviceName = currentDevName,
                 accountIndex = accountIdx,
                 accountName = SyncData.currentAccountName(),
-                lastSeenAt = System.currentTimeMillis(),
+                lastSeenAt = outgoingHlc.physicalMs,
             )
             val initialOutgoing = buildOutgoingPayload(mergedLocal, remotePayload, scope)
                 .withMergedDevice(
@@ -655,8 +668,13 @@ object GitHubSync {
                     remoteDevices = remotePayload?.knownDevices.orEmpty(),
                     excludeIds = legacyIds,
                     resetLegacy = repairMode,
+                    now = outgoingHlc.physicalMs,
                 )
-                .copy(dbEpoch = activeDbEpoch)
+                .copy(
+                    dbEpoch = activeDbEpoch,
+                    hlcTime = outgoingHlc.physicalMs,
+                    hlcLogical = outgoingHlc.logical,
+                )
                 .reconciledCounts()
             val initialOutgoingDigest = contentDigest(initialOutgoing)
 
@@ -697,7 +715,14 @@ object GitHubSync {
                 )
             }
             if (pushOutcome.error != null) {
-                return failSync(prefs, accountIdx, started, pushOutcome.error, counters.errors.toList())
+                return failSync(
+                    prefs = prefs,
+                    accountIdx = accountIdx,
+                    startedMs = started,
+                    msg = pushOutcome.error,
+                    errors = counters.errors.toList(),
+                    resetDetected = pushOutcome.resetDetected,
+                )
             }
 
             val finalMergedLocal = pushOutcome.finalMergedLocal
@@ -720,7 +745,7 @@ object GitHubSync {
                     putString("last_quick_sig_$accountIdx", SyncData.quickSignature())
                 }
                 putString("last_digest_$accountIdx", pushOutcome.finalOutgoingDigest)
-                putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
+                putLong("last_sync_at_$accountIdx", SyncClock.nowUtcMs())
                 remove("last_sync_error_$accountIdx")
             }.apply()
 
@@ -752,7 +777,7 @@ object GitHubSync {
             return SyncResult(
                 ok = true,
                 message = note,
-                durationMs = System.currentTimeMillis() - started,
+                durationMs = SyncClock.monotonicMs() - started,
                 historyAdded = counters.historyAdded,
                 historyUpdated = counters.historyUpdated,
                 historyDeleted = counters.historyDeleted,
@@ -788,6 +813,7 @@ object GitHubSync {
         startedMs: Long,
         msg: String,
         errors: List<String> = emptyList(),
+        resetDetected: Boolean = false,
     ): SyncResult {
         prefs.edit()
             .putString("last_sync_error_$accountIdx", msg)
@@ -797,8 +823,9 @@ object GitHubSync {
         return SyncResult(
             ok = false,
             message = msg,
-            durationMs = System.currentTimeMillis() - startedMs,
+            durationMs = SyncClock.monotonicMs() - startedMs,
             errors = errors,
+            resetDetected = resetDetected,
         )
     }
 
@@ -809,19 +836,47 @@ object GitHubSync {
         quickSig: String? = null,
     ): SyncResult {
         prefs.edit().apply {
-            putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
+            putLong("last_sync_at_$accountIdx", SyncClock.nowUtcMs())
             if (quickSig != null) putString("last_quick_sig_$accountIdx", quickSig)
             remove("last_sync_error_$accountIdx")
         }.apply()
         AutoSync.recordSuccess()
-        return SyncResult(ok = true, durationMs = System.currentTimeMillis() - startedMs)
+        return SyncResult(ok = true, durationMs = SyncClock.monotonicMs() - startedMs)
     }
 
     private fun activeHostActivity(activity: Activity?): Activity? =
         (activity ?: AutoSync.currentResumedActivity() ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
             ?.takeIf { !it.isDestroyed && !it.isFinishing }
 
-    private fun reconcileRemoteResetOrEpoch(
+    private fun hasAnySyncBaseline(context: Context, ledger: SyncLedger): Boolean =
+        GitHubRepoStore.hasAnyCloudSyncState(context) ||
+            ledger.knownHistory().isNotEmpty() ||
+            ledger.knownBookmarks().isNotEmpty() ||
+            ledger.hasPluginBaseline() ||
+            ledger.hasRepoBaseline()
+
+    private fun applyResetState(
+        context: Context,
+        prefs: SharedPreferences,
+        ledger: SyncLedger,
+        resetEpoch: Long,
+        dbEpoch: Long,
+        clearLedgers: Boolean,
+        pauseAutoSync: Boolean,
+    ) {
+        synchronized(SyncEngine.stateLock) {
+            if (clearLedgers) ledger.clearAll()
+            GitHubRepoStore.clearAllCaches(context)
+            prefs.edit().apply {
+                putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, resetEpoch)
+                putLong(GitHubAuth.KEY_DB_EPOCH, dbEpoch)
+                putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
+                if (pauseAutoSync) putBoolean(GitHubAuth.KEY_AUTO_SYNC, false)
+            }.apply()
+        }
+    }
+
+    internal fun reconcileRemoteResetOrEpoch(
         context: Context,
         prefs: SharedPreferences,
         token: String,
@@ -829,6 +884,7 @@ object GitHubSync {
         accountIdx: Int,
         ledger: SyncLedger,
         remote: GitHubRepoStore.DeviceStoreSnapshot,
+        apiBaseUrl: String = "https://api.github.com",
     ): String? {
         val remotePayload = remote.mergedPayload
         val localResetEpoch = prefs.getLong(GitHubAuth.KEY_LAST_RESET_EPOCH, 0L)
@@ -837,44 +893,60 @@ object GitHubSync {
         if (remotePayload == null && !remote.corrupted && !remote.notModified &&
             remote.baseSha == null && !remote.legacyFileExists
         ) {
-            val sentinel = GitHubRepoStore.fetchResetEpoch(context, token, repo).getOrNull() ?: return null
+            val sentinel = GitHubRepoStore.fetchResetEpoch(context, token, repo, apiBaseUrl).getOrNull() ?: return null
             if (sentinel.resetAt <= localResetEpoch) return null
 
-            val hadPriorSync = prefs.getLong("last_sync_at_$accountIdx", 0L) > 0L ||
-                prefs.getString("cached_wire_$accountIdx", null) != null ||
-                !prefs.getString("pdir_files_$accountIdx", null).isNullOrBlank() ||
-                localDbEpoch > 0L ||
-                ledger.knownHistory().isNotEmpty() ||
-                ledger.knownBookmarks().isNotEmpty() ||
-                ledger.hasPluginBaseline() ||
-                ledger.hasRepoBaseline()
-
-            synchronized(SyncEngine.stateLock) {
-                if (hadPriorSync) ledger.clearAll()
-                GitHubRepoStore.clearAllCaches(context)
-                prefs.edit().apply {
-                    putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, sentinel.resetAt)
-                    putLong(GitHubAuth.KEY_DB_EPOCH, sentinel.resetAt)
-                    putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
-                    if (hadPriorSync) putBoolean(GitHubAuth.KEY_AUTO_SYNC, false)
-                }.apply()
-            }
+            val hadPriorSync = hasAnySyncBaseline(context, ledger)
+            applyResetState(
+                context = context,
+                prefs = prefs,
+                ledger = ledger,
+                resetEpoch = sentinel.resetAt,
+                dbEpoch = sentinel.resetAt,
+                clearLedgers = hadPriorSync,
+                pauseAutoSync = hadPriorSync,
+            )
             if (hadPriorSync) {
                 val who = sentinel.device ?: "another device"
                 return "Cloud database was reset on $who. Local sync cache cleared and auto-sync paused — tap Sync now to re-upload."
             }
-        } else if (remotePayload != null && remotePayload.dbEpoch > localDbEpoch) {
-            // Another device nuked and re-seeded a new DB epoch while this device was offline.
-            // Clear stale pre-reset tombstones so they can't wipe the freshly seeded cloud store.
-            synchronized(SyncEngine.stateLock) {
-                ledger.clearAll()
-                GitHubRepoStore.clearCache(context, accountIdx)
-                prefs.edit()
-                    .putLong(GitHubAuth.KEY_DB_EPOCH, remotePayload.dbEpoch)
-                    .putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, maxOf(localResetEpoch, remotePayload.dbEpoch))
-                    .putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
-                    .apply()
+            return null
+        }
+
+        if (remotePayload == null) return null
+
+        val checkLegacyGhost = remotePayload.dbEpoch < localResetEpoch ||
+            (!remote.notModified && remotePayload.dbEpoch == 0L && localResetEpoch == 0L && hasAnySyncBaseline(context, ledger))
+        if (checkLegacyGhost) {
+            val sentinel = GitHubRepoStore.fetchResetEpoch(context, token, repo, apiBaseUrl).getOrNull()
+            if (sentinel != null && sentinel.resetAt >= localResetEpoch && remotePayload.dbEpoch < sentinel.resetAt) {
+                val hadPriorSync = hasAnySyncBaseline(context, ledger)
+                applyResetState(
+                    context = context,
+                    prefs = prefs,
+                    ledger = ledger,
+                    resetEpoch = sentinel.resetAt,
+                    dbEpoch = maxOf(localDbEpoch, sentinel.resetAt),
+                    clearLedgers = sentinel.resetAt > localResetEpoch && hadPriorSync,
+                    pauseAutoSync = true,
+                )
+                val who = sentinel.device?.let { " (reset on $it)" }.orEmpty()
+                return "Older pre-reset device uploaded stale data$who. Auto-sync paused — tap Reset Cloud DB again and update older devices."
             }
+        }
+
+        if (remotePayload.dbEpoch > localDbEpoch) {
+            // Another device nuked and re-seeded a new DB epoch while this device was offline.
+            // Clear stale pre-reset tombstones & caches across all profiles before merging cleanly.
+            applyResetState(
+                context = context,
+                prefs = prefs,
+                ledger = ledger,
+                resetEpoch = maxOf(localResetEpoch, remotePayload.dbEpoch),
+                dbEpoch = remotePayload.dbEpoch,
+                clearLedgers = true,
+                pauseAutoSync = false,
+            )
         }
         return null
     }
@@ -896,14 +968,33 @@ object GitHubSync {
         val plan: MergePlan
         val outcome: SyncData.ApplyOutcome
         synchronized(SyncEngine.stateLock) {
-            plan = MergePlanner.plan(localSnapshot, remotePayload.filtered(scope))
+            val effectiveRemote = if (saveBackupOnFailure) {
+                injectZombieRelicTombstones(
+                    local = localSnapshot,
+                    remote = remotePayload,
+                    knownHistoryIds = ledger.knownHistory(),
+                    knownBookmarkIds = ledger.knownBookmarks(),
+                    calHistoryTimes = ledger.historyTimes(),
+                    calBookmarkTimes = ledger.bookmarkTimes(),
+                    lastSyncAt = prefs.getLong("last_sync_at_$accountIdx", 0L),
+                )
+            } else {
+                remotePayload
+            }
+            plan = MergePlanner.plan(
+                local = localSnapshot,
+                remote = effectiveRemote.filtered(scope),
+                maxAllowedTimeMs = SyncClock.maxAllowedFutureMsOrNull(),
+            )
             if (saveBackupOnFailure && !plan.isEmpty) {
                 prefs.edit().putString("backup_wire_$accountIdx", SyncWire.encode(localSnapshot)).apply()
             }
+            ledger.markApplyInProgress()
             outcome = try {
                 AutoSync.suppressChanges { SyncData.apply(plan) }
             } catch (applyError: Throwable) {
                 if (saveBackupOnFailure) rollbackFromBackup(prefs, accountIdx, ledger)
+                ledger.clearApplyInProgress()
                 return "Recovered local data after write error: ${applyError.message ?: "unknown"}"
             }
         }
@@ -1123,14 +1214,22 @@ object GitHubSync {
                 )
             }
 
+            reconcileRemoteResetOrEpoch(context, prefs, token, repo, accountIdx, ledger, remote)?.let { resetMsg ->
+                return PushOutcome(
+                    pushed = false,
+                    finalMergedLocal = mergedLocal,
+                    finalOutgoing = fullOutgoingPayload,
+                    finalOutgoingDigest = outgoingDigest,
+                    latestRemotePayload = remote.mergedPayload,
+                    error = resetMsg,
+                    resetDetected = true,
+                )
+            }
+            activeDbEpoch = prefs.getLong(GitHubAuth.KEY_DB_EPOCH, activeDbEpoch)
+
             val latestRemotePayload = remote.mergedPayload
-            if (latestRemotePayload != null && latestRemotePayload.dbEpoch > activeDbEpoch) {
-                synchronized(SyncEngine.stateLock) {
-                    ledger.clearAll()
-                    GitHubRepoStore.clearCache(context, accountIdx)
-                    activeDbEpoch = latestRemotePayload.dbEpoch
-                    prefs.edit().putLong(GitHubAuth.KEY_DB_EPOCH, activeDbEpoch).apply()
-                }
+            if (latestRemotePayload != null && latestRemotePayload.hlcTime > 0L) {
+                SyncClock.receive(latestRemotePayload.hlcTime, latestRemotePayload.hlcLogical, prefs)
             }
 
             val retryLocal = synchronized(SyncEngine.stateLock) {
@@ -1168,15 +1267,21 @@ object GitHubSync {
                 retryLocal
             }
 
-            activeDevice = activeDevice.copy(lastSeenAt = System.currentTimeMillis())
+            val retryHlc = SyncClock.tick(prefs)
+            activeDevice = activeDevice.copy(lastSeenAt = retryHlc.physicalMs)
             fullOutgoingPayload = buildOutgoingPayload(mergedLocal, latestRemotePayload, scope)
                 .withMergedDevice(
                     localDevice = activeDevice,
                     remoteDevices = latestRemotePayload?.knownDevices.orEmpty(),
                     excludeIds = legacyIds,
                     resetLegacy = repairMode,
+                    now = retryHlc.physicalMs,
                 )
-                .copy(dbEpoch = activeDbEpoch)
+                .copy(
+                    dbEpoch = activeDbEpoch,
+                    hlcTime = retryHlc.physicalMs,
+                    hlcLogical = retryHlc.logical,
+                )
                 .reconciledCounts()
             outgoingDigest = contentDigest(fullOutgoingPayload)
         }
@@ -1428,13 +1533,66 @@ object GitHubSync {
             p.historyTombstones.size + p.bookmarkTombstones.size +
             p.watchedTombstones.size + p.pluginTombstones.size + p.repoTombstones.size
 
-    /** Normalized content hash so device name or heartbeat timestamps don't trigger redundant pushes. */
+    /**
+     * Retires pre-offline relics when a device reconnects after longer than the 180-day tombstone GC
+     * window so deleted shows/bookmarks don't resurrect, while preserving anything updated offline.
+     */
+    internal fun injectZombieRelicTombstones(
+        local: SyncPayload,
+        remote: SyncPayload,
+        knownHistoryIds: Set<Int>,
+        knownBookmarkIds: Set<Int>,
+        calHistoryTimes: Map<Int, Long>,
+        calBookmarkTimes: Map<Int, Long>,
+        lastSyncAt: Long,
+        trustedNow: Long = SyncClock.nowUtcMs(),
+    ): SyncPayload {
+        if (lastSyncAt < SyncClock.MIN_SANE_EPOCH_MS ||
+            (trustedNow - lastSyncAt) <= SyncClock.ZOMBIE_OFFLINE_THRESHOLD_MS
+        ) {
+            return remote
+        }
+        val remoteHistIds = remote.history.mapTo(HashSet()) { it.parentId }
+        val remoteBmkIds = remote.bookmarks.mapTo(HashSet()) { it.id }
+
+        val extraHistTombs = local.history.mapNotNull { row ->
+            if (row.parentId in knownHistoryIds &&
+                row.parentId !in remoteHistIds &&
+                row.updateTime <= lastSyncAt &&
+                (calHistoryTimes[row.parentId] ?: 0L) in 1L..lastSyncAt
+            ) {
+                Tombstone(row.parentId, trustedNow)
+            } else {
+                null
+            }
+        }
+        val extraBmkTombs = local.bookmarks.mapNotNull { row ->
+            if (row.id in knownBookmarkIds &&
+                row.id !in remoteBmkIds &&
+                row.bookmarkedTime <= lastSyncAt &&
+                (calBookmarkTimes[row.id] ?: 0L) in 1L..lastSyncAt
+            ) {
+                Tombstone(row.id, trustedNow)
+            } else {
+                null
+            }
+        }
+        if (extraHistTombs.isEmpty() && extraBmkTombs.isEmpty()) return remote
+        return remote.copy(
+            historyTombstones = remote.historyTombstones + extraHistTombs,
+            bookmarkTombstones = remote.bookmarkTombstones + extraBmkTombs,
+        )
+    }
+
+    /** Normalized content hash so device name, HLC counter, or heartbeat timestamps don't trigger redundant pushes. */
     fun contentDigest(payload: SyncPayload): String {
         val canonical = SyncWire.encode(
             payload.copy(
                 device = "",
                 isNewDevice = false,
                 warnings = emptyList(),
+                hlcTime = 0L,
+                hlcLogical = 0,
                 knownDevices = payload.knownDevices
                     .sortedBy { it.deviceId }
                     .map { it.copy(lastSeenAt = 0L) },

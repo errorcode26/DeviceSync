@@ -449,7 +449,11 @@ internal object GitHubRepoStore {
             addAll(peerDeltas)
             if (selfDelta != null) add(selfDelta)
         }
-        val mergedPayload = if (allDocs.isEmpty()) null else MergePlanner.foldSnapshots(allDocs)
+        val mergedPayload = if (allDocs.isEmpty()) {
+            null
+        } else {
+            MergePlanner.foldSnapshots(allDocs, maxAllowedTimeMs = SyncClock.maxAllowedFutureMsOrNull())
+        }
         return DeviceStoreSnapshot(
             mergedPayload = mergedPayload,
             basePayload = basePayload,
@@ -762,11 +766,12 @@ internal object GitHubRepoStore {
         token: String,
         repoFullName: String,
         deviceName: String,
-        resetAtMs: Long = System.currentTimeMillis(),
+        resetAtMs: Long = SyncClock.nowUtcMs(),
         apiBaseUrl: String = "https://api.github.com",
     ): Result<String> {
         val branch = resolveDefaultBranch(context, token, repoFullName, apiBaseUrl)
             .getOrElse { return Result.failure(it) }
+        val initialHeadSha = fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl).getOrNull()
 
         val sentinelJson = GitHubJson.objString(
             listOf(
@@ -811,11 +816,22 @@ internal object GitHubRepoStore {
             message = "chore: reset cloud sync database",
             parents = emptyList(),
             apiBaseUrl = apiBaseUrl,
-            expectedHeadSha = null,
+            expectedHeadSha = initialHeadSha,
         ).getOrElse { return Result.failure(it) }
-            ?: return Result.failure(IllegalStateException("Cloud reset interrupted by another upload"))
+            ?: return Result.failure(IllegalStateException("Another device synced while resetting. Please try again."))
 
         return Result.success(commitSha)
+    }
+
+    /** Returns true if any profile on this device holds prior GitHub sync state. */
+    fun hasAnyCloudSyncState(context: Context): Boolean {
+        val prefs = GitHubAuth.prefs(context)
+        if (prefs.getLong(GitHubAuth.KEY_DB_EPOCH, 0L) > 0L) return true
+        return prefs.all.entries.any { (k, v) ->
+            (k.startsWith("last_sync_at_") && (v as? Long ?: 0L) > 0L) ||
+                k.startsWith("cached_wire_") ||
+                k.startsWith("pdir_files_")
+        }
     }
 
     private fun apiGetChecked(
@@ -981,7 +997,7 @@ internal object GitHubRepoStore {
 
     private fun recordRateLimit(context: Context, res: HttpResult) {
         val delayMs = if (res.retryAfterMs > 0L) res.retryAfterMs else 60_000L
-        val until = System.currentTimeMillis() + delayMs
+        val until = SyncClock.nowUtcMs() + delayMs
         GitHubAuth.prefs(context).edit().putLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, until).apply()
     }
 

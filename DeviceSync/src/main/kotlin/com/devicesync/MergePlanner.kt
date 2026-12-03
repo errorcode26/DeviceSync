@@ -28,6 +28,7 @@ data class MergePlan(
     val pluginTombstonesToStore: List<KeyTombstone> = emptyList(),
     val repoTombstonesToStore: List<KeyTombstone> = emptyList(),
     val repoWriteTimes: Map<String, Long> = emptyMap(),
+    val clockSkewClampedCount: Int = 0,
 ) {
     val isEmpty: Boolean
         get() = historyWrites.isEmpty() && historyDeletes.isEmpty() &&
@@ -69,13 +70,20 @@ object MergePlanner {
         return url
     }
 
-    fun plan(local: SyncPayload, remote: SyncPayload): MergePlan {
-        val hist = planHistory(local, remote)
-        val bmk = planBookmarks(local, remote)
-        val plug = planPlugins(local, remote)
-        val repo = planRepos(local, remote)
-        val wat = planWatched(local, remote)
-        val prog = planEpisodeProgress(local, remote, hist)
+    fun plan(
+        local: SyncPayload,
+        remote: SyncPayload,
+        maxAllowedTimeMs: Long? = null,
+        localOriginId: String = local.device,
+        remoteOriginId: String = remote.device,
+    ): MergePlan {
+        val (safeRemote, clampedCount) = sanitizePayload(remote, maxAllowedTimeMs)
+        val hist = planHistory(local, safeRemote, localOriginId, remoteOriginId)
+        val bmk = planBookmarks(local, safeRemote, localOriginId, remoteOriginId)
+        val plug = planPlugins(local, safeRemote)
+        val repo = planRepos(local, safeRemote)
+        val wat = planWatched(local, safeRemote, localOriginId, remoteOriginId)
+        val prog = planEpisodeProgress(local, safeRemote, hist)
 
         return MergePlan(
             historyWrites = hist.writes,
@@ -102,7 +110,79 @@ object MergePlanner {
             pluginTombstonesToStore = plug.tombstonesToStore,
             repoTombstonesToStore = repo.tombstonesToStore,
             repoWriteTimes = repo.writeTimes,
+            clockSkewClampedCount = clampedCount,
         )
+    }
+
+    internal fun winsLww(
+        candTs: Long,
+        curTs: Long,
+        candOrigin: String,
+        curOrigin: String,
+    ): Boolean {
+        if (candTs != curTs) return candTs > curTs
+        return candOrigin.isNotBlank() && curOrigin.isNotBlank() && candOrigin != curOrigin && candOrigin > curOrigin
+    }
+
+    internal fun sanitizePayload(
+        payload: SyncPayload,
+        maxAllowedTimeMs: Long?,
+    ): Pair<SyncPayload, Int> {
+        val ceiling = maxAllowedTimeMs ?: return payload to 0
+        var clamped = 0
+        fun clamp(t: Long): Long = if (t > ceiling) {
+            clamped++
+            ceiling
+        } else {
+            t
+        }
+
+        val safeHistory = payload.history.map { r ->
+            val t = clamp(r.updateTime)
+            if (t != r.updateTime) r.copy(updateTime = t) else r
+        }
+        val safeBookmarks = payload.bookmarks.map { b ->
+            val bt = clamp(b.bookmarkedTime)
+            val lt = clamp(b.latestUpdatedTime)
+            if (bt != b.bookmarkedTime || lt != b.latestUpdatedTime) b.copy(bookmarkedTime = bt, latestUpdatedTime = lt) else b
+        }
+        val safePlugins = payload.plugins.map { p ->
+            val t = clamp(p.updatedAt)
+            if (t != p.updatedAt) p.copy(updatedAt = t) else p
+        }
+        val safeWatched = payload.watchedEpisodes.map { w ->
+            val t = clamp(w.updatedAt)
+            if (t != w.updatedAt) w.copy(updatedAt = t) else w
+        }
+        val safeRepoTimes = payload.repoUpdatedAt.mapValues { (_, t) -> clamp(t) }
+        fun clampTombs(list: List<Tombstone>) = list.map { t ->
+            val ct = clamp(t.time)
+            if (ct != t.time) t.copy(time = ct) else t
+        }
+        fun clampKeyTombs(list: List<KeyTombstone>) = list.map { t ->
+            val ct = clamp(t.time)
+            if (ct != t.time) t.copy(time = ct) else t
+        }
+
+        val safePayload = if (clamped == 0 && payload.newestHistoryTime <= ceiling && payload.newestBookmarkTime <= ceiling) {
+            payload
+        } else {
+            payload.copy(
+                newestHistoryTime = clamp(payload.newestHistoryTime),
+                newestBookmarkTime = clamp(payload.newestBookmarkTime),
+                history = safeHistory,
+                bookmarks = safeBookmarks,
+                plugins = safePlugins,
+                watchedEpisodes = safeWatched,
+                repoUpdatedAt = safeRepoTimes,
+                historyTombstones = clampTombs(payload.historyTombstones),
+                bookmarkTombstones = clampTombs(payload.bookmarkTombstones),
+                watchedTombstones = clampTombs(payload.watchedTombstones),
+                pluginTombstones = clampKeyTombs(payload.pluginTombstones),
+                repoTombstones = clampKeyTombs(payload.repoTombstones),
+            )
+        }
+        return safePayload to clamped
     }
 
     private class HistoryPlan(
@@ -144,7 +224,12 @@ object MergePlanner {
         val added: Int,
     )
 
-    private fun planHistory(local: SyncPayload, remote: SyncPayload): HistoryPlan {
+    private fun planHistory(
+        local: SyncPayload,
+        remote: SyncPayload,
+        localOriginId: String,
+        remoteOriginId: String,
+    ): HistoryPlan {
         val localHistory = local.history.associateBy { it.parentId }
         val localTombs = local.historyTombstones.associateBy { it.id }
         val remoteTombs = remote.historyTombstones.associateBy { it.id }
@@ -176,7 +261,7 @@ object MergePlanner {
                     added++
                     written += id
                 }
-                record.updateTime > mine.updateTime -> {
+                winsLww(record.updateTime, mine.updateTime, remoteOriginId, localOriginId) -> {
                     writes += record
                     updated++
                     written += id
@@ -196,7 +281,12 @@ object MergePlanner {
         return HistoryPlan(writes, deletes, tombstonesToStore, added, updated, suppressed, localHistory, incoming)
     }
 
-    private fun planBookmarks(local: SyncPayload, remote: SyncPayload): BookmarkPlan {
+    private fun planBookmarks(
+        local: SyncPayload,
+        remote: SyncPayload,
+        localOriginId: String,
+        remoteOriginId: String,
+    ): BookmarkPlan {
         val localBookmarks = local.bookmarks.associateBy { it.id }
         val localTombs = local.bookmarkTombstones.associateBy { it.id }
         val remoteTombs = remote.bookmarkTombstones.associateBy { it.id }
@@ -225,7 +315,7 @@ object MergePlanner {
                     added++
                     written += id
                 }
-                record.bookmarkedTime > mine.bookmarkedTime -> {
+                winsLww(record.bookmarkedTime, mine.bookmarkedTime, remoteOriginId, localOriginId) -> {
                     writes += record
                     updated++
                     written += id
@@ -351,7 +441,12 @@ object MergePlanner {
         return out
     }
 
-    private fun planWatched(local: SyncPayload, remote: SyncPayload): WatchedPlan {
+    private fun planWatched(
+        local: SyncPayload,
+        remote: SyncPayload,
+        localOriginId: String,
+        remoteOriginId: String,
+    ): WatchedPlan {
         val localWatched = local.watchedEpisodes.associateBy { it.id }
         val localTombs = local.watchedTombstones.associateBy { it.id }
         val remoteTombs = remote.watchedTombstones.associateBy { it.id }
@@ -377,7 +472,7 @@ object MergePlanner {
                 writes += record
                 added++
                 written += id
-            } else if (record.updatedAt > mine.updatedAt) {
+            } else if (winsLww(record.updatedAt, mine.updatedAt, remoteOriginId, localOriginId)) {
                 // Local is already marked Watched; store the newer timestamp without inflating counts.
                 writes += record
                 written += id
@@ -449,48 +544,62 @@ object MergePlanner {
      * Commutative N-way CRDT join across `base` + any number of `dev_*.ds1` delta payloads.
      * Applies the exact same last-write-wins + tombstone + progress-fraction rules as [plan].
      */
-    fun foldSnapshots(docs: List<SyncPayload>): SyncPayload {
+    fun foldSnapshots(
+        docs: List<SyncPayload>,
+        maxAllowedTimeMs: Long? = null,
+    ): SyncPayload {
         if (docs.isEmpty()) return SyncPayload()
-        if (docs.size == 1) return docs.first().reconciledCounts()
+        val safeDocs = if (maxAllowedTimeMs != null) {
+            docs.map { sanitizePayload(it, maxAllowedTimeMs).first }
+        } else {
+            docs
+        }
+        if (safeDocs.size == 1) return safeDocs.first().reconciledCounts()
 
-        val histTombs = maxTombstones(docs) { it.historyTombstones }
+        val histTombs = maxTombstones(safeDocs) { it.historyTombstones }
         val (histById, liveHist) = foldRecords(
-            docs = docs,
+            docs = safeDocs,
             items = { it.history },
             key = { it.parentId },
             time = { it.updateTime },
             tombTime = { histTombs[it.parentId]?.time },
-            isNewer = { cand, cur -> cand.updateTime > cur.updateTime },
+            isNewer = { cand, candOrig, cur, curOrig ->
+                winsLww(cand.updateTime, cur.updateTime, candOrig, curOrig)
+            },
         )
         val liveHistIds = liveHist.mapTo(HashSet()) { it.parentId }
         val liveHistEpIds = liveHist.mapNotNullTo(HashSet()) { it.episodeId }
         val deletedHistEpIds = histById.filterKeys { it !in liveHistIds }
             .values.mapNotNullTo(HashSet()) { it.episodeId } - liveHistEpIds
 
-        val bmkTombs = maxTombstones(docs) { it.bookmarkTombstones }
+        val bmkTombs = maxTombstones(safeDocs) { it.bookmarkTombstones }
         val (_, liveBmk) = foldRecords(
-            docs = docs,
+            docs = safeDocs,
             items = { it.bookmarks },
             key = { it.id },
             time = { it.bookmarkedTime },
             tombTime = { bmkTombs[it.id]?.time },
-            isNewer = { cand, cur -> cand.bookmarkedTime > cur.bookmarkedTime },
+            isNewer = { cand, candOrig, cur, curOrig ->
+                winsLww(cand.bookmarkedTime, cur.bookmarkedTime, candOrig, curOrig)
+            },
         )
         val liveBmkIds = liveBmk.mapTo(HashSet()) { it.id }
 
-        val watTombs = maxTombstones(docs) { it.watchedTombstones }
+        val watTombs = maxTombstones(safeDocs) { it.watchedTombstones }
         val (_, liveWat) = foldRecords(
-            docs = docs,
+            docs = safeDocs,
             items = { it.watchedEpisodes },
             key = { it.id },
             time = { it.updatedAt },
             tombTime = { watTombs[it.id]?.time },
-            isNewer = { cand, cur -> cand.updatedAt > cur.updatedAt },
+            isNewer = { cand, candOrig, cur, curOrig ->
+                winsLww(cand.updatedAt, cur.updatedAt, candOrig, curOrig)
+            },
         )
         val liveWatIds = liveWat.mapTo(HashSet()) { it.id }
 
         val epById = LinkedHashMap<Int, EpisodeProgressRecord>()
-        docs.forEach { doc ->
+        safeDocs.forEach { doc ->
             doc.episodeProgress.forEach { row ->
                 if (row.episodeId in deletedHistEpIds || row.duration < 30_000L || row.position < 0L) return@forEach
                 val cur = epById[row.episodeId]
@@ -498,22 +607,23 @@ object MergePlanner {
             }
         }
 
-        val plugTombs = maxKeyTombstones(docs, { it.pluginTombstones }) { it }
+        val plugTombs = maxKeyTombstones(safeDocs, { it.pluginTombstones }) { it }
         val (_, livePlug) = foldRecords(
-            docs = docs,
+            docs = safeDocs,
             items = { it.plugins },
             key = { it.internalName },
             time = { it.updatedAt },
             tombTime = { plugTombs[it.internalName]?.time },
-            isNewer = { cand, cur ->
-                cand.version > cur.version || (cand.version == cur.version && cand.updatedAt > cur.updatedAt)
+            isNewer = { cand, candOrig, cur, curOrig ->
+                cand.version > cur.version ||
+                    (cand.version == cur.version && winsLww(cand.updatedAt, cur.updatedAt, candOrig, curOrig))
             },
         )
         val livePlugNames = livePlug.mapTo(HashSet()) { it.internalName }
 
-        val repoTombsByCanon = maxKeyTombstones(docs, { it.repoTombstones }, ::canonicalRepoUrl)
+        val repoTombsByCanon = maxKeyTombstones(safeDocs, { it.repoTombstones }, ::canonicalRepoUrl)
         val repoByCanon = LinkedHashMap<String, Pair<String, Long>>()
-        docs.forEach { doc ->
+        safeDocs.forEach { doc ->
             val timeByCanon = canonicalTimeMap(doc.repoUpdatedAt)
             doc.repos.forEach { url ->
                 val canon = canonicalRepoUrl(url)
@@ -531,19 +641,19 @@ object MergePlanner {
         val liveRepoCanons = liveRepoPairs.keys
 
         val mergedDevices = linkedMapOf<String, DeviceRecord>()
-        docs.forEach { doc ->
+        safeDocs.forEach { doc ->
             doc.knownDevices.forEach { dev ->
                 val cur = mergedDevices[dev.deviceId]
                 if (cur == null || dev.lastSeenAt > cur.lastSeenAt) mergedDevices[dev.deviceId] = dev
             }
         }
-        val primaryDoc = docs.firstOrNull { it.account.isNotBlank() } ?: docs.first()
+        val primaryDoc = safeDocs.firstOrNull { it.account.isNotBlank() } ?: safeDocs.first()
 
         return SyncPayload(
             device = primaryDoc.device,
             isNewDevice = false,
             account = primaryDoc.account,
-            accountIndex = docs.firstOrNull { it.accountIndex >= 0 }?.accountIndex ?: 0,
+            accountIndex = safeDocs.firstOrNull { it.accountIndex >= 0 }?.accountIndex ?: 0,
             history = liveHist.sortedBy { it.parentId },
             bookmarks = liveBmk.sortedBy { it.id },
             plugins = livePlug.sortedBy { it.internalName },
@@ -557,7 +667,9 @@ object MergePlanner {
             repoTombstones = repoTombsByCanon.filterKeys { it !in liveRepoCanons }.values.toList(),
             repoUpdatedAt = liveRepoUpdatedAt,
             knownDevices = mergedDevices.values.toList(),
-            dbEpoch = docs.maxOf { it.dbEpoch },
+            dbEpoch = safeDocs.maxOf { it.dbEpoch },
+            hlcTime = safeDocs.maxOf { it.hlcTime },
+            hlcLogical = safeDocs.maxByOrNull { it.hlcTime }?.hlcLogical ?: 0,
         ).reconciledCounts()
     }
 
@@ -699,24 +811,29 @@ object MergePlanner {
     private fun progressFrac(row: EpisodeProgressRecord): Double =
         row.position.toDouble() / row.duration.coerceAtLeast(1L)
 
+    private class FoldSlot<T>(val row: T, val origin: String)
+
     private inline fun <T, K> foldRecords(
         docs: List<SyncPayload>,
         items: (SyncPayload) -> List<T>,
         key: (T) -> K,
         time: (T) -> Long,
         tombTime: (T) -> Long?,
-        isNewer: (T, T) -> Boolean,
+        isNewer: (T, String, T, String) -> Boolean,
     ): Pair<Map<K, T>, List<T>> {
-        val byKey = LinkedHashMap<K, T>()
+        val byKey = LinkedHashMap<K, FoldSlot<T>>()
         docs.forEach { doc ->
             items(doc).forEach { row ->
                 val k = key(row)
                 val cur = byKey[k]
-                if (cur == null || isNewer(row, cur)) byKey[k] = row
+                if (cur == null || isNewer(row, doc.device, cur.row, cur.origin)) {
+                    byKey[k] = FoldSlot(row, doc.device)
+                }
             }
         }
-        val live = byKey.values.filter { row -> (tombTime(row) ?: Long.MIN_VALUE) < time(row) }
-        return byKey to live
+        val unwrapped = byKey.mapValues { it.value.row }
+        val live = unwrapped.values.filter { row -> (tombTime(row) ?: Long.MIN_VALUE) < time(row) }
+        return unwrapped to live
     }
 
     private inline fun <T, K> deltaEntries(

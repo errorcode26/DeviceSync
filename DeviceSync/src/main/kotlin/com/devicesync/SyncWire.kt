@@ -47,6 +47,9 @@ object SyncWire {
         if (payload.dbEpoch > 0L) {
             append("epoch=").append(payload.dbEpoch).append('\n')
         }
+        if (payload.hlcTime > 0L) {
+            append("hlc=").append(payload.hlcTime).append(':').append(payload.hlcLogical).append('\n')
+        }
 
         payload.history.forEach { row ->
             append("H")
@@ -175,6 +178,8 @@ object SyncWire {
         var newestHistoryTime = 0L
         var newestBookmarkTime = 0L
         var dbEpoch = 0L
+        var hlcTime = 0L
+        var hlcLogical = 0
         var parsedValidRecordOrMeta = false
 
         val history = mutableListOf<HistoryRecord>()
@@ -214,6 +219,10 @@ object SyncWire {
                 line.startsWith("nht=") -> newestHistoryTime = line.substringAfter('=').toLongOrNull() ?: 0L
                 line.startsWith("nbt=") -> newestBookmarkTime = line.substringAfter('=').toLongOrNull() ?: 0L
                 line.startsWith("epoch=") -> dbEpoch = line.substringAfter('=').toLongOrNull() ?: 0L
+                line.startsWith("hlc=") -> HlcTimestamp.parse(line.substringAfter('='))?.let {
+                    hlcTime = it.physicalMs
+                    hlcLogical = it.logical
+                }
                 line.startsWith("H|") -> {
                     val parsed = decodeHistory(line)
                     if (parsed == null) warnings += "Skipped a malformed history row."
@@ -310,6 +319,8 @@ object SyncWire {
             repoTombstones = repoTombstones,
             repoUpdatedAt = repoUpdatedAt,
             dbEpoch = dbEpoch,
+            hlcTime = hlcTime,
+            hlcLogical = hlcLogical,
         )
     }
 

@@ -2,6 +2,7 @@ package com.devicesync
 
 import android.app.Activity
 import android.content.Context
+import android.content.SharedPreferences
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import kotlinx.coroutines.runBlocking
@@ -23,34 +24,55 @@ object SyncEngine {
      */
     fun prepareLocal(
         ledger: SyncLedger,
-        now: Long = System.currentTimeMillis(),
+        now: Long = SyncClock.nowUtcMs(),
         currentHistoryIds: Set<Int>? = null,
         currentBookmarkIds: Set<Int>? = null,
         currentWatchedIds: Set<Int>? = null,
         currentHistoryTimes: Map<Int, Long>? = null,
         currentBookmarkTimes: Map<Int, Long>? = null,
     ) {
-        val histTimes = currentHistoryTimes ?: if (currentHistoryIds == null) SyncData.historyTimestampMap() else null
+        val rawHistMap = if (currentHistoryTimes == null && currentHistoryIds == null) SyncData.historyTimestampMap() else null
+        val prevRawHist = ledger.rawHistoryTimes()
+        val prevCalHist = ledger.historyTimes()
+        val histTimes = currentHistoryTimes ?: rawHistMap?.mapValues { (id, rawTs) ->
+            SyncClock.translateWallTimestamp(rawTs, prevRawHist[id] ?: 0L, prevCalHist[id] ?: 0L)
+        }
         val resolvedHistIds = currentHistoryIds ?: histTimes?.keys ?: SyncData.historyIdsOrNull()
+
+        val rawBmkMap = if (currentBookmarkTimes == null && currentBookmarkIds == null) SyncData.bookmarkTimestampMap() else null
+        val prevRawBmk = ledger.rawBookmarkTimes()
+        val prevCalBmk = ledger.bookmarkTimes()
+        val bmkTimes = currentBookmarkTimes ?: rawBmkMap?.mapValues { (id, rawTs) ->
+            SyncClock.translateWallTimestamp(rawTs, prevRawBmk[id] ?: 0L, prevCalBmk[id] ?: 0L)
+        }
+        val resolvedBmkIds = currentBookmarkIds ?: bmkTimes?.keys ?: SyncData.bookmarkIdsOrNull()
+
+        // If a previous SyncData.apply crashed before commitMerge completed, re-sync the live disk
+        // baseline cleanly without inventing false local-deletion tombstones.
+        if (currentHistoryIds == null && currentBookmarkIds == null && ledger.wasApplyInterrupted()) {
+            if (histTimes != null && bmkTimes != null) {
+                ledger.commitWithTimes(histTimes, bmkTimes, rawHistMap ?: histTimes, rawBmkMap ?: bmkTimes)
+            }
+            ledger.clearApplyInProgress()
+        }
+
         reconcileCollection(
             now = now,
             currentIds = resolvedHistIds,
             currentTimes = histTimes,
             knownIds = ledger.knownHistory(),
-            previousTimes = ledger.historyTimes(),
+            previousTimes = prevCalHist,
             existingTombstones = ledger.historyTombstones(),
             addTombstones = ledger::storeHistoryTombstones,
             removeTombstones = ledger::removeHistoryTombstones,
         )
 
-        val bmkTimes = currentBookmarkTimes ?: if (currentBookmarkIds == null) SyncData.bookmarkTimestampMap() else null
-        val resolvedBmkIds = currentBookmarkIds ?: bmkTimes?.keys ?: SyncData.bookmarkIdsOrNull()
         reconcileCollection(
             now = now,
             currentIds = resolvedBmkIds,
             currentTimes = bmkTimes,
             knownIds = ledger.knownBookmarks(),
-            previousTimes = ledger.bookmarkTimes(),
+            previousTimes = prevCalBmk,
             existingTombstones = ledger.bookmarkTombstones(),
             addTombstones = ledger::storeBookmarkTombstones,
             removeTombstones = ledger::removeBookmarkTombstones,
@@ -234,19 +256,35 @@ object SyncEngine {
 
         // Forget remote-ordered deletes BEFORE re-checking disk so peer tombstones keep
         // their original timestamps while anything the user deleted mid-sync gets a fresh tombstone.
-        if (plan.historyDeletes.isNotEmpty() || plan.bookmarkDeletes.isNotEmpty()) {
+        if (plan.historyWrites.isNotEmpty() || plan.bookmarkWrites.isNotEmpty() ||
+            plan.historyDeletes.isNotEmpty() || plan.bookmarkDeletes.isNotEmpty()
+        ) {
             val histDeletes = plan.historyDeletes.toSet()
             val bmkDeletes = plan.bookmarkDeletes.toSet()
-            val histTimes = ledger.historyTimes()
-            val bmkTimes = ledger.bookmarkTimes()
-            val nextHist = ledger.knownHistory()
-                .filter { it !in histDeletes }
-                .associateWith { histTimes[it] ?: 0L }
-            val nextBmk = ledger.knownBookmarks()
-                .filter { it !in bmkDeletes }
-                .associateWith { bmkTimes[it] ?: 0L }
-            ledger.commitWithTimes(nextHist, nextBmk)
+            val histTimes = ledger.historyTimes().toMutableMap()
+            val rawHistTimes = ledger.rawHistoryTimes().toMutableMap()
+            val bmkTimes = ledger.bookmarkTimes().toMutableMap()
+            val rawBmkTimes = ledger.rawBookmarkTimes().toMutableMap()
+            histDeletes.forEach { histTimes.remove(it); rawHistTimes.remove(it) }
+            bmkDeletes.forEach { bmkTimes.remove(it); rawBmkTimes.remove(it) }
+            plan.historyWrites.forEach { row ->
+                histTimes[row.parentId] = row.updateTime
+                rawHistTimes[row.parentId] = row.updateTime
+            }
+            plan.bookmarkWrites.forEach { row ->
+                bmkTimes[row.id] = row.bookmarkedTime
+                rawBmkTimes[row.id] = row.bookmarkedTime
+            }
+            val nextKnownHist = (ledger.knownHistory() - histDeletes) + plan.historyWrites.map { it.parentId }
+            val nextKnownBmk = (ledger.knownBookmarks() - bmkDeletes) + plan.bookmarkWrites.map { it.id }
+            ledger.commitWithTimes(
+                nextKnownHist.associateWith { histTimes[it] ?: 0L },
+                nextKnownBmk.associateWith { bmkTimes[it] ?: 0L },
+                nextKnownHist.associateWith { rawHistTimes[it] ?: 0L },
+                nextKnownBmk.associateWith { rawBmkTimes[it] ?: 0L },
+            )
         }
+        ledger.clearApplyInProgress()
         if (plan.pluginsToDelete.isNotEmpty()) {
             val deleted = plan.pluginsToDelete.toSet()
             ledger.setPluginTimes(ledger.pluginTimes().filterKeys { it !in deleted })
@@ -289,37 +327,53 @@ object SyncEngine {
 
     /** Saves current live history/bookmark/plugin/repo state and sweeps obsolete/expired tombstones. */
     fun commitLocalSnapshot(ledger: SyncLedger, checkDeletesFirst: Boolean = true) {
-        val now = System.currentTimeMillis()
+        val now = SyncClock.nowUtcMs()
         if (checkDeletesFirst) prepareLocal(ledger, now)
-        val histTimes = SyncData.historyTimestampMap()
-        val bmkTimes = SyncData.bookmarkTimestampMap()
-        val histMap = histTimes ?: (SyncData.historyIdsOrNull() ?: ledger.knownHistory())
-            .associateWith { ledger.historyTimes()[it] ?: 0L }
-        val bmkMap = bmkTimes ?: (SyncData.bookmarkIdsOrNull() ?: ledger.knownBookmarks())
-            .associateWith { ledger.bookmarkTimes()[it] ?: 0L }
+        val rawHistTimes = SyncData.historyTimestampMap()
+        val rawBmkTimes = SyncData.bookmarkTimestampMap()
+        val prevRawHist = ledger.rawHistoryTimes()
+        val prevCalHist = ledger.historyTimes()
+        val prevRawBmk = ledger.rawBookmarkTimes()
+        val prevCalBmk = ledger.bookmarkTimes()
 
-        if (histTimes != null) {
+        val histMap = rawHistTimes?.mapValues { (id, rawTs) ->
+            SyncClock.translateWallTimestamp(rawTs, prevRawHist[id] ?: 0L, prevCalHist[id] ?: 0L)
+        } ?: (SyncData.historyIdsOrNull() ?: ledger.knownHistory())
+            .associateWith { prevCalHist[it] ?: 0L }
+        val bmkMap = rawBmkTimes?.mapValues { (id, rawTs) ->
+            SyncClock.translateWallTimestamp(rawTs, prevRawBmk[id] ?: 0L, prevCalBmk[id] ?: 0L)
+        } ?: (SyncData.bookmarkIdsOrNull() ?: ledger.knownBookmarks())
+            .associateWith { prevCalBmk[it] ?: 0L }
+
+        if (rawHistTimes != null) {
             val staleHist = ledger.historyTombstones().mapNotNull { t ->
-                val live = histTimes[t.id] ?: return@mapNotNull null
+                val live = histMap[t.id] ?: return@mapNotNull null
                 if (live > t.time) t.id else null
             }
             if (staleHist.isNotEmpty()) ledger.removeHistoryTombstones(staleHist)
         }
-        if (bmkTimes != null) {
+        if (rawBmkTimes != null) {
             val staleBmk = ledger.bookmarkTombstones().mapNotNull { t ->
-                val live = bmkTimes[t.id] ?: return@mapNotNull null
+                val live = bmkMap[t.id] ?: return@mapNotNull null
                 if (live > t.time) t.id else null
             }
             if (staleBmk.isNotEmpty()) ledger.removeBookmarkTombstones(staleBmk)
         }
 
-        ledger.commitWithTimes(histMap, bmkMap)
+        ledger.commitWithTimes(
+            histMap,
+            bmkMap,
+            rawHistTimes ?: histMap,
+            rawBmkTimes ?: bmkMap,
+        )
 
         PluginRepoStore.installedPluginMapOrNull()?.let { diskPlugins ->
             val prev = ledger.pluginTimes()
             val hasBaseline = ledger.hasPluginBaseline()
+            val floor = if (hasBaseline) now else 1L
             val resolved = diskPlugins.mapValues { (name, diskMtime) ->
-                prev[name] ?: maxOf(diskMtime, if (hasBaseline) now else 1L)
+                val calDiskMtime = SyncClock.translateWallTimestamp(diskMtime)
+                prev[name] ?: if (calDiskMtime > 0L) maxOf(calDiskMtime, floor) else floor
             }
             val stalePluginTombs = ledger.pluginTombstones().mapNotNull { t ->
                 val live = resolved[t.key] ?: return@mapNotNull null
@@ -363,17 +417,19 @@ object SyncEngine {
         deviceName: String,
         onProgress: (String, Float) -> Unit,
     ): SyncResult {
-        val started = System.currentTimeMillis()
+        val started = SyncClock.monotonicMs()
         val errors = mutableListOf<String>()
 
         fun fail(message: String): SyncResult = SyncResult(
             ok = false,
             message = message,
-            durationMs = System.currentTimeMillis() - started,
+            durationMs = SyncClock.monotonicMs() - started,
             errors = errors.toList(),
         )
 
         if (!scope.any) return fail("Pick at least one thing to sync.")
+        val prefs = GitHubAuth.prefs(activity)
+        SyncClock.restoreFromPrefs(prefs)
 
         try {
             val local = synchronized(stateLock) {
@@ -396,6 +452,7 @@ object SyncEngine {
 
             val manifest = SyncWire.decode(manifestText)
                 ?: return fail("The other device sent an unexpected response.")
+            if (manifest.hlcTime > 0L) SyncClock.receive(manifest.hlcTime, manifest.hlcLogical, prefs)
 
             accountMismatch(manifest)?.let { return fail(it) }
 
@@ -485,9 +542,10 @@ object SyncEngine {
             // One round trip carries data and repositories, even for a plugins-only sync.
             if (scope.any) {
                 onProgress("Merging history and bookmarks...", 0.62f)
+                val outgoing = stampLocalHlc(local, prefs)
                 val result = SyncHttp.postResult(
                     "http://$host:$port/sync/apply?${scope.asQuery()}",
-                    SyncWire.encode(local),
+                    SyncWire.encode(outgoing),
                     60_000,
                     authHeaders,
                 )
@@ -503,7 +561,13 @@ object SyncEngine {
                 val applied: SyncData.ApplyOutcome
                 val extOutcome: PluginRepoStore.ExtensionApplyOutcome
                 synchronized(stateLock) {
-                    computed = MergePlanner.plan(local, remote.filtered(scope))
+                    if (remote.hlcTime > 0L) SyncClock.receive(remote.hlcTime, remote.hlcLogical, prefs)
+                    computed = MergePlanner.plan(
+                        local = local,
+                        remote = remote.filtered(scope),
+                        maxAllowedTimeMs = SyncClock.maxAllowedFutureMsOrNull(),
+                    )
+                    ledger.markApplyInProgress()
                     applied = AutoSync.suppressChanges { SyncData.apply(computed) }
                     extOutcome = PluginRepoStore.applyRepoAndPluginChanges(activity, computed, scope.plugins)
                     // Commit only AFTER disk adds/deletes settle so snapshot doesn't capture stale state.
@@ -535,7 +599,7 @@ object SyncEngine {
 
             return SyncResult(
                 ok = true,
-                durationMs = System.currentTimeMillis() - started,
+                durationMs = SyncClock.monotonicMs() - started,
                 historyAdded = historyAdded,
                 historyUpdated = historyUpdated,
                 historyDeleted = historyDeleted,
@@ -571,7 +635,7 @@ object SyncEngine {
         deviceName: String,
         onProgress: (String, Float) -> Unit,
     ): Pair<SyncResult, String> {
-        val started = System.currentTimeMillis()
+        val started = SyncClock.monotonicMs()
 
         val incoming = SyncWire.decode(body)
             ?: return SyncResult(ok = false, message = "Malformed payload.") to ""
@@ -580,6 +644,9 @@ object SyncEngine {
             return SyncResult(ok = false, message = it) to ""
         }
 
+        val prefs = GitHubAuth.prefs(context)
+        SyncClock.restoreFromPrefs(prefs)
+
         return try {
             synchronized(stateLock) {
                 prepareLocal(ledger)
@@ -587,7 +654,13 @@ object SyncEngine {
                 val local = SyncData.snapshot(scope, deviceName, ledger)
 
                 onProgress("Merging history and bookmarks...", 0.55f)
-                val plan = MergePlanner.plan(local, incoming.filtered(scope))
+                if (incoming.hlcTime > 0L) SyncClock.receive(incoming.hlcTime, incoming.hlcLogical, prefs)
+                val plan = MergePlanner.plan(
+                    local = local,
+                    remote = incoming.filtered(scope),
+                    maxAllowedTimeMs = SyncClock.maxAllowedFutureMsOrNull(),
+                )
+                ledger.markApplyInProgress()
                 val outcome = AutoSync.suppressChanges { SyncData.apply(plan) }
                 val extOutcome = PluginRepoStore.applyRepoAndPluginChanges(context, plan, scope.plugins)
 
@@ -597,7 +670,7 @@ object SyncEngine {
 
                 val result = SyncResult(
                     ok = true,
-                    durationMs = System.currentTimeMillis() - started,
+                    durationMs = SyncClock.monotonicMs() - started,
                     historyAdded = plan.historyAdded,
                     historyUpdated = plan.historyUpdated,
                     historyDeleted = outcome.historyDeleted,
@@ -616,15 +689,20 @@ object SyncEngine {
                 )
 
                 onProgress("Sending this device's data back...", 0.9f)
-                result to SyncWire.encode(local)
+                result to SyncWire.encode(stampLocalHlc(local, prefs))
             }
         } catch (e: Exception) {
             return SyncResult(
                 ok = false,
                 message = "Could not apply the data: ${e.message ?: e.javaClass.simpleName}",
-                durationMs = System.currentTimeMillis() - started,
+                durationMs = SyncClock.monotonicMs() - started,
             ) to ""
         }
+    }
+
+    internal fun stampLocalHlc(payload: SyncPayload, prefs: SharedPreferences? = null): SyncPayload {
+        val hlc = SyncClock.tick(prefs)
+        return payload.copy(hlcTime = hlc.physicalMs, hlcLogical = hlc.logical)
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")

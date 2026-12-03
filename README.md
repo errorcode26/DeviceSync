@@ -4,11 +4,11 @@
 
 ## Install
 
-1. CloudStream **Settings → Extensions → Add repository**:
+1. CloudStream **Settings â†’ Extensions â†’ Add repository**:
    ```text
    https://raw.githubusercontent.com/errorcode26/DeviceSync/builds/repo.json
    ```
-2. Install **DeviceSync** and open its Settings icon (`⚙`).
+2. Install **DeviceSync** and open its Settings icon (`âš™`).
 
 ---
 
@@ -29,7 +29,7 @@
 - Auto-creates/verifies a **private** repo named `cloudstream-devicesync-data` on the user's own GitHub account (refuses public repos).
 - Stores per-profile directories `p_<idx>/` (`p_0/base.ds1` + tiny per-device delta files `dev_<hwId>.ds1`, auto-migrating legacy `profile_<idx>.ds1`). Directory `ETag` `304` + per-blob `sha` caching skips downloading unchanged files and eliminates multi-device `409` push races; atomic CRDT folding (`foldProfileStore`) rolls deltas into `base.ds1`.
 - **Git commit history compaction:** Configurable cadence inside **Sync options** (`Off`, `15`, `30` default, `50`, `100` pushes) plus manual **Clean commits now** folds active deltas and rewrites the branch tip to a single orphan root commit (`parents: []`) while aborting safely if another device pushed concurrently.
-- **Cloud DB reset:** Manual **Reset Cloud DB** (with inline confirmation) replaces all remote data (`p_*/*`, `profile_*.ds1`) and commit history with a single clean `sync_reset.json` marker commit, clears local sync ledgers/caches, pauses auto-sync, and signals peers via `sync_reset.json` + `SyncPayload.dbEpoch` so offline devices drop stale pre-reset tombstones instead of auto-re-uploading.
+- **Cloud DB reset:** Manual **Reset Cloud DB** (with inline confirmation) replaces all remote data (`p_*/*`, `profile_*.ds1`) and commit history with a single clean `sync_reset.json` marker commit (with branch-head CAS guard), clears local sync ledgers/caches across all profiles, pauses auto-sync, aborts concurrent multi-profile uploads/retries, and blocks stale `dbEpoch == 0` ghost uploads via `sync_reset.json` + `SyncPayload.dbEpoch`.
 
 ### Auto-Sync Cadence & Quota ([AutoSync.kt](DeviceSync/src/main/kotlin/com/devicesync/AutoSync.kt), [CloudNudge.kt](DeviceSync/src/main/kotlin/com/devicesync/CloudNudge.kt))
 - **GitHub limits:** Authenticated user token gets `5,000 req/hr` primary (`0` cost on `304 Not Modified`), `900 pts/min` secondary (`GET = 1 pt`, `PUT = 5 pts`), `~80/min` & `~500/hr` writes.
@@ -47,11 +47,14 @@
 
 ---
 
-## Merge Rules, Profiles & Recovery ([SyncModels.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncModels.kt), [MergePlanner.kt](DeviceSync/src/main/kotlin/com/devicesync/MergePlanner.kt), [SyncWire.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](DeviceSync/src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncEngine.kt))
+## Merge Rules, Profiles & Recovery ([SyncModels.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncModels.kt), [MergePlanner.kt](DeviceSync/src/main/kotlin/com/devicesync/MergePlanner.kt), [SyncClock.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncClock.kt), [SyncWire.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](DeviceSync/src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncEngine.kt))
 
 - **`DS1` Wire Protocol (`|`-escaped lines):**
-  - Metadata (`device`, `new`, `account`, `accountIndex`, optional `epoch` after a Cloud DB reset, counts/timestamps)
-  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (user repo URLs + timestamp; prebuilt CloudStream repos excluded), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|` (180-day tombstones actively swept on snapshot; re-checked inside `commitMerge`/`commitLocalSnapshot` so mid-sync deletions still emit tombstones instead of bouncing back), `D|` (device heartbeat list, 90-day TTL, max 20; timestamp ignored in `contentDigest()` so heartbeats never spam `PUT`s).
+  - Metadata (`device`, `new`, `account`, `accountIndex`, optional `epoch` after a Cloud DB reset, `hlc` physical:logical Hybrid Logical Clock, counts/timestamps)
+  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (user repo URLs + timestamp; prebuilt CloudStream repos excluded), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|` (180-day tombstones actively swept on snapshot; re-checked inside `commitMerge`/`commitLocalSnapshot` so mid-sync deletions still emit tombstones instead of bouncing back), `D|` (device heartbeat list, 90-day TTL, max 20; `hlc` & device heartbeat timestamps ignored in `contentDigest()` so polls never spam `PUT`s).
+- **Calibrated UTC & Hybrid Logical Clock (`SyncClock`):**
+  - Passively calibrates UTC from GitHub HTTP `Date` headers (filtering `Age > 0` proxies and RTT spikes `> 3s`, anchored to monotonic `SystemClock.elapsedRealtime()`) with emergency UDP/123 SNTP (`time.google.com`, zero secrets sent) only when TLS fails on `1970`-boot TVs.
+  - Shifts/rescues skewed device writes (`> 5s` skew or pre-2020 broken RTC timestamps), clamps rogue future timestamps at `calibratedUtc + 2m`, breaks identical-millisecond ties deterministically by `deviceId`/`deviceName`, un-poisons future HLC floors on calibration, and retires pre-offline relics older than `175d` (`injectZombieRelicTombstones`) before CloudStream's `180d` tombstone GC window.
 - **Deterministic conflict resolution:**
   - Newer timestamp wins for history (`updateTime`), bookmarks (`bookmarkedTime`), watched episodes (`updatedAt`), plugins, and user repositories; episode positions keep highest progress fraction (`> 0.5%` delta).
   - Tombstones propagate deletions across Cloud and Wi-Fi unless an item was re-watched, re-bookmarked, or reinstalled at a newer timestamp (`record.time > tomb.time`), guarded by `loadedLocalPlugins && loadedOnlinePlugins` on boot so early background syncs never emit false deletes.
@@ -83,7 +86,7 @@
 ## UI & Compatibility Notes ([SyncScreen.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncScreen.kt), [SyncComponents.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncComponents.kt))
 
 - **Compose ABI (`compileOnly` `1.7.6` -> CloudStream `1.11.x`):** Pure `foundation` / `BasicText` / fractional widths (avoids Material3 and `Modifier.weight` signature drift).
-- **Mobile + Android TV:** Adaptive layout (`detectWideOrTv`) switches between Phone (`MobileHeaderBar` + `DockedBottomNav`) and TV / ≥700dp widescreens (`TvSideNavRail` + two-column D-pad grids), with `THIS DEVICE` inline rename + active `PROFILE` tiles, clean `ConnectedDevicesCard` rows, D-pad focus rings (`onFocusChanged`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding.
+- **Mobile + Android TV:** Adaptive layout (`detectWideOrTv`) switches between Phone (`MobileHeaderBar` + `DockedBottomNav`) and TV / â‰¥700dp widescreens (`TvSideNavRail` + two-column D-pad grids), with `THIS DEVICE` inline rename + active `PROFILE` tiles, clean `ConnectedDevicesCard` rows, D-pad focus rings (`onFocusChanged`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding.
 
 ---
 
@@ -99,11 +102,11 @@ DEVICESYNC_GITHUB_CLIENT_ID=your_oauth_client_id
 
 ### Commands
 ```bash
-# Unit tests (89 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
+# Unit tests (99 JVM tests: LocalTokenDropTest, SyncClockTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
 ./gradlew :DeviceSync:testDebugUnitTest --no-daemon
 
 # Build plugin (.cs3) & generate plugins.json
-./gradlew makePluginsJson --no-daemon
+./gradlew :DeviceSync:make makePluginsJson --no-daemon
 
 # Host locally over Wi-Fi for testing (bump version in DeviceSync/build.gradle.kts first)
 python scripts/serve_cs3.py --port 8080
