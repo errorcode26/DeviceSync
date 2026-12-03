@@ -23,33 +23,35 @@
 
 ## Cloud Sync Architecture
 
-### Auth & Private Storage ([GitHubSync.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubSync.kt), [LocalTokenDrop.kt](DeviceSync/src/main/kotlin/com/devicesync/LocalTokenDrop.kt))
-- **OAuth Device Flow** (`https://github.com/login/device/code` -> `access_token`) using public `BuildConfig.GITHUB_CLIENT_ID` (no `client_secret`, no backend server) or **Personal Access Token** (`repo` scope validated via `X-OAuth-Scopes`).
-- **Phone-to-TV Wi-Fi Token Drop (`LocalTokenDropServer`):** When Personal Token is opened on Android TV, the TV hosts an ephemeral one-time LAN webpage (`http://<tv-ip>:<port>/<10-char-secret>`) behind a QR code so phone browsers can paste a saved token (or generate a uniquely named `patNewUrl` token and save it for reuse) with zero TV remote typing.
+### Auth, Private Storage & Maintenance ([GitHubSync.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubSync.kt), [GitHubAuth.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubAuth.kt), [GitHubRepoStore.kt](DeviceSync/src/main/kotlin/com/devicesync/GitHubRepoStore.kt), [LocalTokenDrop.kt](DeviceSync/src/main/kotlin/com/devicesync/LocalTokenDrop.kt))
+- **OAuth Device Flow** (`https://github.com/login/device/code` -> `access_token`) using public `BuildConfig.GITHUB_CLIENT_ID` (no `client_secret`, no backend server) or **Personal Access Token** (supports single-repo Fine-Grained PATs scoped only to `cloudstream-devicesync-data` via `PAT_FINE_GRAINED_URL`, as well as classic `repo` PATs validated via `X-OAuth-Scopes`).
+- **Phone-to-TV Wi-Fi Token Drop (`LocalTokenDropServer`):** When Personal Token is opened on Android TV, the TV serves an ephemeral LAN webpage (`http://<tv-ip>:<port>/<10-char-secret>#<144-char-pad>`) behind a QR code so phones can paste a saved token (or create a fine-grained/classic token) with zero TV remote typing. The `#fragment` never leaves the browser in HTTP `GET`; client JS XOR-masks the submitted PAT into `cipher=<hex>` on `POST`, and the socket shuts down automatically after `1` valid token, `10m` TTL, or `5` failed token attempts.
 - Auto-creates/verifies a **private** repo named `cloudstream-devicesync-data` on the user's own GitHub account (refuses public repos).
-- Stores one snapshot file per profile index: `profile_0.ds1`, `profile_1.ds1`, etc.
+- Stores per-profile directories `p_<idx>/` (`p_0/base.ds1` + tiny per-device delta files `dev_<hwId>.ds1`, auto-migrating legacy `profile_<idx>.ds1`). Directory `ETag` `304` + per-blob `sha` caching skips downloading unchanged files and eliminates multi-device `409` push races; atomic CRDT folding (`foldProfileStore`) rolls deltas into `base.ds1`.
+- **Git commit history compaction:** Configurable cadence inside **Sync options** (`Off`, `15`, `30` default, `50`, `100` pushes) plus manual **Clean commits now** folds active deltas and rewrites the branch tip to a single orphan root commit (`parents: []`) while aborting safely if another device pushed concurrently.
+- **Cloud DB reset:** Manual **Reset Cloud DB** (with inline confirmation) replaces all remote data (`p_*/*`, `profile_*.ds1`) and commit history with a single clean `sync_reset.json` marker commit, clears local sync ledgers/caches, pauses auto-sync, and signals peers via `sync_reset.json` + `SyncPayload.dbEpoch` so offline devices drop stale pre-reset tombstones instead of auto-re-uploading.
 
 ### Auto-Sync Cadence & Quota ([AutoSync.kt](DeviceSync/src/main/kotlin/com/devicesync/AutoSync.kt), [CloudNudge.kt](DeviceSync/src/main/kotlin/com/devicesync/CloudNudge.kt))
 - **GitHub limits:** Authenticated user token gets `5,000 req/hr` primary (`0` cost on `304 Not Modified`), `900 pts/min` secondary (`GET = 1 pt`, `PUT = 5 pts`), `~80/min` & `~500/hr` writes.
 
 | Trigger | Timing | Mechanism |
 | :--- | :--- | :--- |
-| **Startup / Profile switch** | `600ms` | Priority pull + non-focus-stealing top pill ([SyncStatusBanner.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncStatusBanner.kt)) |
+| **Startup / Profile switch** | `600ms` | Priority pull; quiet top pill ([SyncStatusBanner.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncStatusBanner.kt)) only shown when changes sync or on error |
 | **Same-LAN instant sync** | `~250ms` | 1-packet UDP broadcast nudge (`UDP 45873`, `3s` dedupe) sent after any push |
-| **Foreground idle keep-fresh** | `20s` | `If-None-Match` (`ETag` -> `304`), `0` primary quota; stops when backgrounded |
-| **Discrete edits** | `8s` debounce | `VIDEO_WATCH_STATE`, bookmarks, plugins/repos (`SharedPreferences` + events) |
-| **Continuous playback** | `25s`–`45s` max hold | `VIDEO_POS_DUR` checkpoints (never starved by continuous ticks) + `800ms` exit flush |
+| **Foreground idle keep-fresh** | `45s -> 300s` | Adaptive `ETag` `304` poll (`45s`, `90s`, `180s`, `300s`); paused during active video playback and when backgrounded |
+| **Discrete edits** | `5s` debounce | `VIDEO_WATCH_STATE`, bookmarks, `RESULT_RESUME_WATCHING` delete, plugins/repos (`SharedPreferences` + events) |
+| **Playback scrobbling** | `10s` pause / `5m` max | `VIDEO_POS_DUR` slides a `10s` pause/stop detector (`800ms` on app background) with a `5m` checkpoint instead of mid-movie spam |
 
-- **Idle fast-path:** `SyncData.quickSignature()` checks counts/timestamps/plugin versions in memory before scanning `.cs3` SHA-256 hashes on disk when `304 Not Modified` returns.
+- **Idle fast-path & `.cs3` SHA cache:** `SyncData.quickSignature()` checks counts/timestamps/plugin versions in memory, and [PluginRepoStore.cachedFileSha256](DeviceSync/src/main/kotlin/com/devicesync/PluginRepoStore.kt) caches `.cs3` SHA-256 digests by `(size, mtime)` to avoid repeated binary hashing.
 - **Rate-limit & conflict protection ([SyncHttp.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncHttp.kt)):** Honors `Retry-After` and `X-RateLimit-Reset` on `403`/`429` (`60s -> 300s -> 900s` backoff), skips background traffic until cooldown expires, and handles `409`/`422`/`404` write conflicts with fresh re-fetch + re-merge retries.
 
 ---
 
-## Merge Rules, Profiles & Recovery ([SyncModels.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncModels.kt), [SyncData.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncData.kt), [SyncEngine.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncEngine.kt))
+## Merge Rules, Profiles & Recovery ([SyncModels.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncModels.kt), [MergePlanner.kt](DeviceSync/src/main/kotlin/com/devicesync/MergePlanner.kt), [SyncWire.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](DeviceSync/src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncEngine.kt))
 
 - **`DS1` Wire Protocol (`|`-escaped lines):**
-  - Metadata (`device`, `new`, `account`, `accountIndex`, counts/timestamps)
-  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (repo URLs + timestamp), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|` (180-day tombstones for shows, bookmarks, watched flags, plugins, and user repos), `D|` (device heartbeat list, 90-day TTL, max 20; timestamp ignored in `contentDigest()` so heartbeats never spam `PUT`s).
+  - Metadata (`device`, `new`, `account`, `accountIndex`, optional `epoch` after a Cloud DB reset, counts/timestamps)
+  - `H|` (history + header cache + resume), `B|` (bookmarks), `P|` (plugins + install timestamp), `R|` (user repo URLs + timestamp; prebuilt CloudStream repos excluded), `WE|` (watched episodes), `EP|` (episode progress `>= 30s`), `TH|`/`TB|`/`TW|`/`TP|`/`TR|` (180-day tombstones actively swept on snapshot; re-checked inside `commitMerge`/`commitLocalSnapshot` so mid-sync deletions still emit tombstones instead of bouncing back), `D|` (device heartbeat list, 90-day TTL, max 20; timestamp ignored in `contentDigest()` so heartbeats never spam `PUT`s).
 - **Deterministic conflict resolution:**
   - Newer timestamp wins for history (`updateTime`), bookmarks (`bookmarkedTime`), watched episodes (`updatedAt`), plugins, and user repositories; episode positions keep highest progress fraction (`> 0.5%` delta).
   - Tombstones propagate deletions across Cloud and Wi-Fi unless an item was re-watched, re-bookmarked, or reinstalled at a newer timestamp (`record.time > tomb.time`), guarded by `loadedLocalPlugins && loadedOnlinePlugins` on boot so early background syncs never emit false deletes.
@@ -66,9 +68,15 @@
 ## Privacy & Security
 
 - **Zero backend servers, analytics, or IP/region telemetry.**
-- Requests go strictly to `github.com` / `api.github.com` (`User-Agent: DeviceSync-CloudStream`) and CloudStream plugin repositories when installing plugins.
+- Cloud requests go strictly over TLS-verified HTTPS (`SSLSocketFactory` + hostname verification, even for `PATCH`) to `github.com` / `api.github.com` (`User-Agent: DeviceSync-CloudStream`) and CloudStream plugin repositories when installing plugins.
 - Stored device metadata is limited to `Build.MODEL` (or custom label in **Sync options**) and a permanent `h-` 10-hex SHA-256 hardware fingerprint (`ANDROID_ID` / MAC fallback) stored outside auth prefs (survives sign-out/reinstall and auto-prunes legacy duplicate ghosts).
-- LAN broadcasts use private interfaces (`isSiteLocalAddress`); `CloudNudge` hashes usernames (`12`-char SHA-256 prefix) and transmits no plaintext credentials or watch history.
+- **LAN Sync hardening ([SyncServer.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncServer.kt), [SyncSession.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncSession.kt), [SyncProtocol.kt](DeviceSync/src/main/kotlin/com/devicesync/SyncProtocol.kt), [LanDiscovery.kt](DeviceSync/src/main/kotlin/com/devicesync/LanDiscovery.kt)):**
+  - `6`-digit `SecureRandom` pairing PIN (`100000..999999`, `120s` TTL, `3`-attempt per-IP lockout) and `256`-bit `SecureRandom` session token (`15m` TTL) compared with `constantTimeEquals`.
+  - Bearer tokens use `Authorization: Bearer ...` headers for sync RPCs, are pinned to the paired peer's IP (`pairedRemoteIp`), enforce a `10`-attempt wrong-token lockout, and restrict `/sync/staged` to loopback (`127.0.0.1`).
+  - Both LAN HTTP servers reject non-local/WAN clients via `isLocalClientAddress` (loopback, link-local, RFC1918 site-local, IPv6 ULA `fc00::/7`) and bound header reads via `readHttpHeaders` (`64` lines / `8,192` bytes max per line).
+  - `POST /sync/plugin` requires a matching `sha` SHA-256 digest and `http(s)://` repository URL; wildcard UDP discovery (`DEVICESYNC?*`, UDP `45872`) redacts profile names and item counts unless the probe includes the pairing code.
+- `CloudNudge` (UDP `45873`) broadcasts only private subnets with a `12`-hex SHA-256 username tag to trigger a foreground GitHub HTTPS poll (never transmits tokens or sync data).
+- *Note on Local Wi-Fi vs Public Wi-Fi:* LAN Sync and `LocalTokenDropServer` operate over local `http://` (the QR `#fragment` pad only defends against passive sniffing on HTTP). Use OAuth Device Flow and GitHub Cloud HTTPS on untrusted/public networks.
 
 ---
 
@@ -87,11 +95,11 @@ Set your GitHub OAuth App Client ID (public, no secret needed) in gitignored `lo
 sdk.dir=/path/to/Android/Sdk
 DEVICESYNC_GITHUB_CLIENT_ID=your_oauth_client_id
 ```
-*(In GitHub Actions, store `DEVICESYNC_GITHUB_CLIENT_ID` as a repository secret — [build.yml](.github/workflows/build.yml).)*
+*(In CI, pass `DEVICESYNC_GITHUB_CLIENT_ID` via repository secret/environment.)*
 
 ### Commands
 ```bash
-# Unit tests (75 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
+# Unit tests (89 JVM tests: LocalTokenDropTest, SyncCloudTest, SyncMergeTest, SyncProtocolTest)
 ./gradlew :DeviceSync:testDebugUnitTest --no-daemon
 
 # Build plugin (.cs3) & generate plugins.json

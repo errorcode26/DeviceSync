@@ -78,11 +78,13 @@ class LocalTokenDropTest {
             assertEquals(404, wrongRes.first)
             assertFalse(wrongRes.second.contains("<form"))
 
-            // Valid secret path serves escaped helper page with paste-first UI, unique GitHub URL, and reuse tip.
-            val getRes = http("GET", dropUrl!!)
+            // Valid secret path serves escaped helper page with paste-first UI, fine-grained option, and QR size fits v10.
+            assertTrue(QrCode.encode(dropUrl!!).size > 0)
+            val getRes = http("GET", dropUrl)
             assertEquals(200, getRes.first)
             assertTrue(getRes.second.contains("Bob&#39;s &lt;TV&gt;"))
             assertTrue(getRes.second.contains("PASTE SAVED TOKEN"))
+            assertTrue(getRes.second.contains("https://github.com/settings/personal-access-tokens/new"))
             assertTrue(getRes.second.contains("https://github.com/settings/tokens/new"))
             assertTrue(getRes.second.contains("https://github.com/settings/tokens"))
             assertTrue(getRes.second.contains("save it in Notes or a password manager"))
@@ -150,6 +152,48 @@ class LocalTokenDropTest {
             assertTrue(liveServer.isRunning)
         } finally {
             liveServer.stop()
+        }
+    }
+
+    @Test
+    fun `extractToken unmasks fragment-padded cipher and enforces attempt lockout`() {
+        val pad = ByteArray(108) { ((it * 37 + 11) and 0xFF).toByte() }
+        val samplePat = "github_pat_11ABCDEFG_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        val patBytes = samplePat.toByteArray(Charsets.UTF_8)
+        val cipherHex = buildString(patBytes.size * 2) {
+            patBytes.forEachIndexed { idx, b ->
+                val x = (b.toInt() and 0xFF) xor (pad[idx % pad.size].toInt() and 0xFF)
+                append(x.toString(16).padStart(2, '0'))
+            }
+        }
+        assertEquals(
+            samplePat,
+            LocalTokenDropServer.extractToken(
+                "application/x-www-form-urlencoded",
+                "cipher=$cipherHex",
+                maskPad = pad,
+            ),
+        )
+        assertNull(LocalTokenDropServer.unmaskHex("zz", pad))
+
+        val server = LocalTokenDropServer(
+            deviceName = "TV",
+            hostProvider = { "127.0.0.1" },
+            onValidateToken = { GitHubSync.AuthPollResult.Failed("Invalid GitHub token.") },
+        )
+        val url = server.start()!!
+        try {
+            repeat(4) {
+                val res = http("POST", url, "token=bad_$it", "application/x-www-form-urlencoded")
+                assertEquals(400, res.first)
+                assertTrue(server.isRunning)
+            }
+            val fifth = http("POST", url, "token=bad_final", "application/x-www-form-urlencoded")
+            assertEquals(429, fifth.first)
+            Thread.sleep(50)
+            assertFalse(server.isRunning)
+        } finally {
+            server.stop()
         }
     }
 

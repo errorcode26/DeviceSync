@@ -2,6 +2,8 @@ package com.devicesync
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.net.InetAddress
+import java.security.MessageDigest
 
 /**
  * Wire format helpers kept free of Android imports so they can be exercised by
@@ -9,11 +11,53 @@ import java.io.InputStream
  */
 object SyncProtocol {
 
+    const val DEFAULT_MAX_HEADER_LINES = 64
+    const val DEFAULT_MAX_HEADER_LINE_BYTES = 8_192
+
     data class Request(
         val method: String,
         val path: String,
         val query: Map<String, String>,
     )
+
+    /** Accepts only loopback, link-local, RFC1918 site-local, or IPv6 unique-local (`fc00::/7`) addresses. */
+    fun isLocalClientAddress(address: InetAddress?): Boolean {
+        if (address == null) return false
+        if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) {
+            return true
+        }
+        val raw = address.address
+        return raw.size == 16 && (raw[0].toInt() and 0xFE) == 0xFC
+    }
+
+    /** Constant-time string equality for secrets, PINs, and bearer tokens. */
+    fun constantTimeEquals(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * Reads HTTP headers into lowercase-keyed map. Returns null when line count or
+     * per-line byte bounds are exceeded so slow/unbounded header floods abort cleanly.
+     */
+    fun readHttpHeaders(
+        input: InputStream,
+        maxLines: Int = DEFAULT_MAX_HEADER_LINES,
+        maxLineBytes: Int = DEFAULT_MAX_HEADER_LINE_BYTES,
+    ): Map<String, String>? {
+        val headers = mutableMapOf<String, String>()
+        var count = 0
+        while (true) {
+            val line = readHttpLine(input, maxBytes = maxLineBytes) ?: break
+            if (line.isEmpty()) return headers
+            if (++count > maxLines || line.length >= maxLineBytes) return null
+            val sep = line.indexOf(':')
+            if (sep > 0) {
+                headers[line.substring(0, sep).trim().lowercase()] = line.substring(sep + 1).trim()
+            }
+        }
+        return headers
+    }
 
     /** Parses a raw request line such as `GET /ping?token=1234 HTTP/1.1`. */
     fun parseRequestLine(line: String): Request? {

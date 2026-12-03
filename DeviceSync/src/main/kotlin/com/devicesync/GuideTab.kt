@@ -56,7 +56,7 @@ internal fun GuideTabContent(
             Label(
                 "1. Join the same Wi-Fi on both devices.\n" +
                     "2. Tap Host on one and Join on the other.\n" +
-                    "3. Enter the 4-digit code and tap Sync Now.",
+                    "3. Enter the 6-digit code and tap Sync Now.",
                 13.sp,
                 MUTED,
             )

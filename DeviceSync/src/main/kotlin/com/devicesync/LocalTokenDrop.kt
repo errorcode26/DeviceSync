@@ -3,21 +3,24 @@ package com.devicesync
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Ephemeral one-time LAN HTTP companion page for Android TV Personal Access Token onboarding.
  *
  * When a TV user opens "Use Personal Token", the TV serves a local webpage on a random secret path
- * (`http://<tv-ip>:<port>/<secret>`). Scanning its QR code on a phone opens that helper page, links
- * directly to GitHub's pre-filled PAT page, and posts the copied token straight back over Wi-Fi.
+ * (`http://<tv-ip>:<port>/<secret>#<mask-pad>`). The `#` fragment never leaves the phone browser in
+ * the GET request; pure JS uses it to XOR-mask the token before POSTing back over Wi-Fi.
  */
 internal class LocalTokenDropServer(
     private val deviceName: String,
-    private val githubTokenUrl: String = GitHubSync.patNewUrl(deviceName),
-    private val manageTokensUrl: String = GitHubSync.PAT_MANAGE_URL,
+    private val githubTokenUrl: String = GitHubAuth.patNewUrl(deviceName),
+    private val fineGrainedTokenUrl: String = GitHubAuth.PAT_FINE_GRAINED_URL,
+    private val manageTokensUrl: String = GitHubAuth.PAT_MANAGE_URL,
     private val hostProvider: () -> String? = { LanScan.localAddress() },
     private val ttlMs: Long = DEFAULT_TTL_MS,
+    private val allowRemoteClients: Boolean = false,
     private val onValidateToken: (String) -> GitHubSync.AuthPollResult,
     private val onAccepted: ((GitHubSync.AuthPollResult.Authorized) -> Unit)? = null,
     private val onRejected: ((String) -> Unit)? = null,
@@ -26,9 +29,12 @@ internal class LocalTokenDropServer(
     companion object {
         const val DEFAULT_TTL_MS = 10 * 60_000L
         private const val SOCKET_TIMEOUT_MS = 10_000
-        private const val MAX_HEADER_LINES = 64
         private const val MAX_BODY_BYTES = 8 * 1024
+        private const val MAX_BAD_SECRET_ATTEMPTS = 8
+        private const val MAX_FAILED_TOKEN_ATTEMPTS = 5
+        private const val MASK_PAD_BYTES = 108 // 144 Base64url chars -> comfortably within QR v10 213-byte cap
         private const val SECRET_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+        private const val B64_URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         private val random = SecureRandom()
 
         fun generateSecret(length: Int = 10): String = buildString(length) {
@@ -37,14 +43,48 @@ internal class LocalTokenDropServer(
             }
         }
 
-        /** Extracts `token` from a form-urlencoded or JSON POST payload. */
-        fun extractToken(contentType: String?, body: String): String {
+        internal fun encodeBase64Url(bytes: ByteArray): String {
+            require(bytes.size % 3 == 0)
+            val out = StringBuilder((bytes.size / 3) * 4)
+            var i = 0
+            while (i < bytes.size) {
+                val n = ((bytes[i].toInt() and 0xFF) shl 16) or
+                    ((bytes[i + 1].toInt() and 0xFF) shl 8) or
+                    (bytes[i + 2].toInt() and 0xFF)
+                out.append(B64_URL[(n ushr 18) and 0x3F])
+                out.append(B64_URL[(n ushr 12) and 0x3F])
+                out.append(B64_URL[(n ushr 6) and 0x3F])
+                out.append(B64_URL[n and 0x3F])
+                i += 3
+            }
+            return out.toString()
+        }
+
+        internal fun unmaskHex(cipherHex: String, pad: ByteArray): String? {
+            if (cipherHex.isEmpty() || cipherHex.length % 2 != 0 || pad.isEmpty()) return null
+            val out = ByteArray(cipherHex.length / 2)
+            for (i in out.indices) {
+                val hi = Character.digit(cipherHex[i * 2], 16)
+                val lo = Character.digit(cipherHex[i * 2 + 1], 16)
+                if (hi < 0 || lo < 0) return null
+                val b = ((hi shl 4) or lo) xor (pad[i % pad.size].toInt() and 0xFF)
+                out[i] = b.toByte()
+            }
+            return out.toString(Charsets.UTF_8).trim()
+        }
+
+        /** Extracts `token` or decodes masked `cipher` from a form-urlencoded or JSON POST payload. */
+        fun extractToken(contentType: String?, body: String, maskPad: ByteArray = ByteArray(0)): String {
             val lower = contentType?.lowercase().orEmpty()
             if ("application/json" in lower || body.trimStart().startsWith("{")) {
                 val obj = GitHubJson.parseObject(body)
+                val cipher = GitHubJson.str(obj, "cipher")?.trim()
+                if (!cipher.isNullOrEmpty() && maskPad.isNotEmpty()) {
+                    unmaskHex(cipher, maskPad)?.let { return it }
+                }
                 return GitHubJson.str(obj, "token")?.trim().orEmpty()
             }
-            return body.split('&')
+            val form = body.split('&')
                 .asSequence()
                 .mapNotNull { pair ->
                     val eq = pair.indexOf('=')
@@ -52,16 +92,23 @@ internal class LocalTokenDropServer(
                     else SyncProtocol.urlDecode(pair.substring(0, eq)).trim() to
                         SyncProtocol.urlDecode(pair.substring(eq + 1))
                 }
-                .firstOrNull { (k, _) -> k == "token" }
-                ?.second
-                ?.trim()
-                .orEmpty()
+                .toMap()
+            val cipher = form["cipher"]?.trim()
+            if (!cipher.isNullOrEmpty() && maskPad.isNotEmpty()) {
+                unmaskHex(cipher, maskPad)?.let { return it }
+            }
+            return form["token"]?.trim().orEmpty()
         }
     }
 
     private val running = AtomicBoolean(false)
+    private val badSecretAttempts = ConcurrentHashMap<String, Int>()
+    private val failedTokenAttempts = ConcurrentHashMap<String, Int>()
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
+
+    @Volatile
+    private var maskPad: ByteArray = ByteArray(0)
 
     @Volatile
     var secret: String = ""
@@ -85,9 +132,11 @@ internal class LocalTokenDropServer(
         val bound = runCatching { ServerSocket(0) }.getOrNull() ?: return null
 
         val nextSecret = generateSecret()
-        val url = "http://$host:${bound.localPort}/$nextSecret"
+        val nextPad = ByteArray(MASK_PAD_BYTES).also { random.nextBytes(it) }
+        val url = "http://$host:${bound.localPort}/$nextSecret#${encodeBase64Url(nextPad)}"
         serverSocket = bound
         secret = nextSecret
+        maskPad = nextPad
         dropUrl = url
         expiresAtMs = System.currentTimeMillis() + ttlMs
         running.set(true)
@@ -105,6 +154,9 @@ internal class LocalTokenDropServer(
         serverSocket = null
         acceptThread = null
         dropUrl = null
+        maskPad = ByteArray(0)
+        badSecretAttempts.clear()
+        failedTokenAttempts.clear()
     }
 
     private fun acceptLoop(socket: ServerSocket) {
@@ -127,20 +179,18 @@ internal class LocalTokenDropServer(
 
         client.use { socket ->
             try {
+                if (!allowRemoteClients && !SyncProtocol.isLocalClientAddress(socket.inetAddress)) {
+                    writeAndFlush(socket, SyncProtocol.response(403, "text/plain", "LAN access only"))
+                    return
+                }
                 socket.soTimeout = SOCKET_TIMEOUT_MS
+                val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
                 val input = socket.getInputStream()
                 val requestLine = SyncProtocol.readHttpLine(input) ?: return
 
-                val headers = mutableMapOf<String, String>()
-                var headerCount = 0
-                while (headerCount++ < MAX_HEADER_LINES) {
-                    val line = SyncProtocol.readHttpLine(input) ?: break
-                    if (line.isEmpty()) break
-                    val sep = line.indexOf(':')
-                    if (sep > 0) {
-                        headers[line.substring(0, sep).trim().lowercase()] =
-                            line.substring(sep + 1).trim()
-                    }
+                val headers = SyncProtocol.readHttpHeaders(input) ?: run {
+                    writeAndFlush(socket, SyncProtocol.response(400, "text/plain", "Headers too large"))
+                    return
                 }
 
                 val length = headers["content-length"]?.toLongOrNull() ?: 0L
@@ -155,12 +205,18 @@ internal class LocalTokenDropServer(
 
                 val response = when {
                     request == null -> SyncProtocol.response(400, "text/plain", "Bad request")
-                    secret.isBlank() || request.path != expectedPath ->
-                        SyncProtocol.response(404, "text/html", renderPage(
-                            statusTitle = "Link not found",
-                            error = "Scan the QR code again from DeviceSync on your TV.",
-                            showForm = false,
-                        ))
+                    secret.isBlank() || !SyncProtocol.constantTimeEquals(request.path, expectedPath) -> {
+                        val misses = badSecretAttempts.compute(remoteIp) { _, v -> (v ?: 0) + 1 } ?: 1
+                        if (misses >= MAX_BAD_SECRET_ATTEMPTS) {
+                            SyncProtocol.response(429, "text/plain", "Too many invalid requests")
+                        } else {
+                            SyncProtocol.response(404, "text/html", renderPage(
+                                statusTitle = "Link not found",
+                                error = "Scan the QR code again from DeviceSync on your TV.",
+                                showForm = false,
+                            ))
+                        }
+                    }
                     System.currentTimeMillis() > expiresAtMs -> {
                         stopAfterResponse = true
                         SyncProtocol.response(410, "text/html", renderPage(
@@ -171,28 +227,54 @@ internal class LocalTokenDropServer(
                     }
                     request.method == "GET" -> SyncProtocol.response(200, "text/html", renderPage())
                     request.method == "POST" -> {
-                        val token = extractToken(headers["content-type"], bodyBytes.toString(Charsets.UTF_8))
-                        if (token.isBlank()) {
-                            onRejected?.invoke("Empty token received from phone")
-                            SyncProtocol.response(400, "text/html", renderPage(
-                                error = "Paste your GitHub token before tapping Verify & Connect.",
+                        val priorFails = failedTokenAttempts.getOrDefault(remoteIp, 0)
+                        if (priorFails >= MAX_FAILED_TOKEN_ATTEMPTS) {
+                            stopAfterResponse = true
+                            SyncProtocol.response(429, "text/html", renderPage(
+                                statusTitle = "Too many attempts",
+                                error = "Reopen Personal Token on your TV to generate a fresh link.",
+                                showForm = false,
                             ))
                         } else {
-                            when (val auth = onValidateToken(token)) {
-                                is GitHubSync.AuthPollResult.Authorized -> {
-                                    stopAfterResponse = true
-                                    acceptedAuth = auth
-                                    SyncProtocol.response(200, "text/html", renderSuccessPage(auth.username))
-                                }
-                                is GitHubSync.AuthPollResult.Failed -> {
-                                    onRejected?.invoke(auth.reason)
-                                    SyncProtocol.response(400, "text/html", renderPage(error = auth.reason))
-                                }
-                                else -> {
-                                    onRejected?.invoke("Could not verify GitHub token.")
-                                    SyncProtocol.response(400, "text/html", renderPage(
-                                        error = "Could not verify GitHub token.",
-                                    ))
+                            val token = extractToken(headers["content-type"], bodyBytes.toString(Charsets.UTF_8), maskPad)
+                            if (token.isBlank()) {
+                                val nextFails = failedTokenAttempts.compute(remoteIp) { _, v -> (v ?: 0) + 1 } ?: 1
+                                onRejected?.invoke("Empty token received from phone")
+                                if (nextFails >= MAX_FAILED_TOKEN_ATTEMPTS) stopAfterResponse = true
+                                SyncProtocol.response(400, "text/html", renderPage(
+                                    error = "Paste your GitHub token before tapping Verify & Connect.",
+                                    showForm = !stopAfterResponse,
+                                ))
+                            } else {
+                                when (val auth = onValidateToken(token)) {
+                                    is GitHubSync.AuthPollResult.Authorized -> {
+                                        stopAfterResponse = true
+                                        acceptedAuth = auth
+                                        SyncProtocol.response(200, "text/html", renderSuccessPage(auth.username))
+                                    }
+                                    is GitHubSync.AuthPollResult.Failed -> {
+                                        val nextFails = failedTokenAttempts.compute(remoteIp) { _, v -> (v ?: 0) + 1 } ?: 1
+                                        onRejected?.invoke(auth.reason)
+                                        if (nextFails >= MAX_FAILED_TOKEN_ATTEMPTS) {
+                                            stopAfterResponse = true
+                                            SyncProtocol.response(429, "text/html", renderPage(
+                                                statusTitle = "Too many invalid tokens",
+                                                error = "Reopen Personal Token on your TV for a fresh QR code.",
+                                                showForm = false,
+                                            ))
+                                        } else {
+                                            SyncProtocol.response(400, "text/html", renderPage(error = auth.reason))
+                                        }
+                                    }
+                                    else -> {
+                                        val nextFails = failedTokenAttempts.compute(remoteIp) { _, v -> (v ?: 0) + 1 } ?: 1
+                                        onRejected?.invoke("Could not verify GitHub token.")
+                                        if (nextFails >= MAX_FAILED_TOKEN_ATTEMPTS) stopAfterResponse = true
+                                        SyncProtocol.response(400, "text/html", renderPage(
+                                            error = "Could not verify GitHub token.",
+                                            showForm = !stopAfterResponse,
+                                        ))
+                                    }
                                 }
                             }
                         }
@@ -243,6 +325,7 @@ internal class LocalTokenDropServer(
         val safeDev = SyncProtocol.htmlEscape(deviceName)
         val safeTitle = SyncProtocol.htmlEscape(statusTitle)
         val safeGitUrl = SyncProtocol.htmlEscape(githubTokenUrl)
+        val safeFineUrl = SyncProtocol.htmlEscape(fineGrainedTokenUrl)
         val safeManageUrl = SyncProtocol.htmlEscape(manageTokensUrl)
         val safePath = SyncProtocol.htmlEscape("/$secret")
         val errorHtml = error?.let {
@@ -252,21 +335,57 @@ internal class LocalTokenDropServer(
             """
             <div class="step">
               <div class="step-num">STEP 1 · PASTE SAVED TOKEN FOR $safeDev</div>
-              <p class="hint" style="margin:0 0 10px">Already have a <code>ghp_...</code> token saved? Reuse it across all your phones &amp; TVs.</p>
-              <form method="post" action="$safePath" onsubmit="var b=document.getElementById('go');b.disabled=true;b.textContent='Checking token...';">
+              <p class="hint" style="margin:0 0 10px">Already have a token saved? Reuse it across all your phones &amp; TVs.</p>
+              <form method="post" action="$safePath" onsubmit="return sendTok(this);">
+                <input type="hidden" id="cip" name="cipher" value="">
                 <div class="row">
-                  <input id="tok" name="token" type="password" placeholder="ghp_... or github_pat_..." autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus>
+                  <input id="tok" name="token" type="password" placeholder="github_pat_... or ghp_..." autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus>
                   <button type="button" class="eye" onclick="var i=document.getElementById('tok');var p=i.type==='password';i.type=p?'text':'password';this.textContent=p?'Hide':'Show';">Show</button>
                 </div>
                 <button id="go" class="btn primary" type="submit">Verify &amp; Connect TV</button>
               </form>
+              <p class="hint">Only use QR Wi-Fi drop on a trusted home network. Do not submit tokens over public or hotel Wi-Fi.</p>
             </div>
             <div class="step">
-              <div class="step-num">NEED ONE? CREATE ONCE &amp; SAVE IT SAFELY</div>
-              <a class="btn secondary" href="$safeGitUrl" target="_blank" rel="noopener noreferrer">Create New Token on GitHub (repo)</a>
+              <div class="step-num">SAFER OPTION · SINGLE-REPO FINE-GRAINED TOKEN</div>
+              <a class="btn secondary" href="$safeFineUrl" target="_blank" rel="noopener noreferrer">Create Fine-Grained Token (Recommended)</a>
+              <div class="tip"><b>Least privilege:</b> Limit repository access strictly to <code>${SyncProtocol.htmlEscape(GitHubAuth.REPO_NAME)}</code> with <b>Contents: Read &amp; write</b> so the token cannot touch your other private repos.</div>
+            </div>
+            <div class="step">
+              <div class="step-num">QUICK CLASSIC TOKEN · CREATE ONCE &amp; SAVE SAFELY</div>
+              <a class="btn secondary" href="$safeGitUrl" target="_blank" rel="noopener noreferrer">Create Classic Token on GitHub (repo)</a>
               <div class="tip"><b>Tip:</b> Keep <b>repo</b> checked, tap <b>Generate token</b>, copy it, and <b>save it in Notes or a password manager</b> so you don't need to create new tokens for future devices.</div>
               <a class="linkrow" href="$safeManageUrl" target="_blank" rel="noopener noreferrer">Manage or regenerate existing tokens &rarr;</a>
             </div>
+            <script>
+            (function(){
+              var k=location.hash?location.hash.slice(1):'';
+              try{if(!k&&sessionStorage.getItem('ds_pad'))k=sessionStorage.getItem('ds_pad');if(k)sessionStorage.setItem('ds_pad',k);}catch(e){}
+              window._dsPad=k;
+            })();
+            function decPad(s){
+              var a='$B64_URL',out=[];
+              if(!s||s.length%4!==0)return null;
+              for(var i=0;i<s.length;i+=4){
+                var c0=a.indexOf(s[i]),c1=a.indexOf(s[i+1]),c2=a.indexOf(s[i+2]),c3=a.indexOf(s[i+3]);
+                if(c0<0||c1<0||c2<0||c3<0)return null;
+                var n=(c0<<18)|(c1<<12)|(c2<<6)|c3;
+                out.push((n>>16)&255,(n>>8)&255,n&255);
+              }
+              return out;
+            }
+            function sendTok(f){
+              var b=document.getElementById('go'),t=document.getElementById('tok'),c=document.getElementById('cip');
+              b.disabled=true;b.textContent='Checking token...';
+              var p=decPad(window._dsPad);
+              if(p&&p.length&&window.TextEncoder){
+                var raw=new TextEncoder().encode(t.value),hex='';
+                for(var i=0;i<raw.length;i++){var v=(raw[i]^p[i%p.length]).toString(16);hex+=(v.length<2?'0'+v:v);}
+                c.value=hex;t.name='';
+              }else{c.name='';}
+              return true;
+            }
+            </script>
             """.trimIndent()
         } else {
             ""
@@ -276,7 +395,7 @@ internal class LocalTokenDropServer(
             """
             <div class="pill">DEVICESYNC · WI-FI DROP</div>
             <h1>$safeTitle</h1>
-            <p class="muted">Paste an existing GitHub token or create one safely from your phone and send it straight to your TV.</p>
+            <p class="muted">Paste an existing GitHub token or create a repo-scoped token safely from your phone and send it to your TV.</p>
             $errorHtml
             $formHtml
             """.trimIndent()

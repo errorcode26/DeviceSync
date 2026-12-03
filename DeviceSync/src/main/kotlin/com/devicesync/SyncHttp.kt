@@ -1,11 +1,20 @@
 package com.devicesync
 
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /** A response plus a reason when it failed, so the UI never has to guess. */
 data class HttpResult(
@@ -41,17 +50,25 @@ object SyncHttp {
     fun post(url: String, body: String, timeoutMs: Int = 30_000): String? =
         postResult(url, body, timeoutMs).body
 
-    fun getResult(url: String, timeoutMs: Int = 3_000): HttpResult =
-        request(url, "GET", null, timeoutMs)
+    fun getResult(
+        url: String,
+        timeoutMs: Int = 3_000,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpResult = request(url, "GET", null, timeoutMs, extraHeaders = headers)
 
-    fun postResult(url: String, body: String, timeoutMs: Int = 30_000): HttpResult =
-        request(url, "POST", body.toByteArray(Charsets.UTF_8), timeoutMs)
+    fun postResult(
+        url: String,
+        body: String,
+        timeoutMs: Int = 30_000,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpResult = request(url, "POST", body.toByteArray(Charsets.UTF_8), timeoutMs, extraHeaders = headers)
 
-    fun postBytes(url: String, body: ByteArray, timeoutMs: Int = 60_000): Boolean =
-        postBytesResult(url, body, timeoutMs).ok
-
-    fun postBytesResult(url: String, body: ByteArray, timeoutMs: Int = 60_000): HttpResult =
-        request(url, "POST", body, timeoutMs, "application/octet-stream")
+    fun postBytesResult(
+        url: String,
+        body: ByteArray,
+        timeoutMs: Int = 60_000,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpResult = request(url, "POST", body, timeoutMs, "application/octet-stream", extraHeaders = headers)
 
     fun apiRequest(
         url: String,
@@ -59,14 +76,21 @@ object SyncHttp {
         jsonBody: String? = null,
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Int = 15_000,
-    ): HttpResult = request(
-        url = url,
-        method = method,
-        payload = jsonBody?.toByteArray(Charsets.UTF_8),
-        timeoutMs = timeoutMs,
-        contentType = "application/json; charset=utf-8",
-        extraHeaders = headers,
-    )
+    ): HttpResult {
+        val bytes = jsonBody?.toByteArray(Charsets.UTF_8)
+        val contentType = "application/json; charset=utf-8"
+        if (method.equals("PATCH", ignoreCase = true)) {
+            return patchViaSocket(url, bytes, contentType, headers, timeoutMs)
+        }
+        return request(
+            url = url,
+            method = method,
+            payload = bytes,
+            timeoutMs = timeoutMs,
+            contentType = contentType,
+            extraHeaders = headers,
+        )
+    }
 
     private fun request(
         url: String,
@@ -92,31 +116,18 @@ object SyncHttp {
             }
 
             val code = connection.responseCode
-            val etag = connection.getHeaderField("ETag")?.trim()
-            val retryAfterMs = parseRetryDelayMs(connection, code)
-            val oauthScopes = connection.getHeaderField("X-OAuth-Scopes")?.trim()
             val stream: InputStream? =
                 if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() }
 
-            // The server puts a human reason in `ERROR\nreason=...`; keep it.
-            val detail = if (code in 200..299 || code == 304) {
-                null
-            } else {
-                text?.lineSequence()
-                    ?.firstOrNull { it.startsWith("reason=") }
-                    ?.substringAfter('=')
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-            }
-
-            HttpResult(
+            buildHttpResult(
                 code = code,
-                body = if (code in 200..299) text else null,
-                error = detail,
-                etag = etag,
-                retryAfterMs = retryAfterMs,
-                oauthScopes = oauthScopes,
+                text = text,
+                etag = connection.getHeaderField("ETag")?.trim(),
+                retryAfterHeader = connection.getHeaderField("Retry-After"),
+                remainingHeader = connection.getHeaderField("X-RateLimit-Remaining"),
+                resetHeader = connection.getHeaderField("X-RateLimit-Reset"),
+                oauthScopes = connection.getHeaderField("X-OAuth-Scopes")?.trim(),
             )
         } catch (t: Throwable) {
             HttpResult(code = 0, body = null, error = describe(t, timeoutMs))
@@ -125,18 +136,196 @@ object SyncHttp {
         }
     }
 
+    // HttpURLConnection throws ProtocolException("Invalid HTTP method: PATCH") on Android/JVM,
+    // and reflection into java.base breaks on newer JDKs. A tiny HTTP/1.1 socket request avoids both.
+    private fun patchViaSocket(
+        url: String,
+        payload: ByteArray?,
+        contentType: String,
+        extraHeaders: Map<String, String>,
+        timeoutMs: Int,
+    ): HttpResult {
+        var sock: Socket? = null
+        return try {
+            val parsed = URL(url)
+            val isHttps = parsed.protocol.equals("https", ignoreCase = true)
+            val host = parsed.host
+            val port = if (parsed.port > 0) parsed.port else if (isHttps) 443 else 80
+            val hostHeader = if (parsed.port > 0) "$host:${parsed.port}" else host
+            val requestTarget = parsed.file.ifEmpty { "/" }
+
+            val plain = Socket()
+            plain.connect(InetSocketAddress(host, port), 5_000)
+            plain.soTimeout = timeoutMs
+            sock = if (isHttps) {
+                val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                    .createSocket(plain, host, port, true) as SSLSocket
+                ssl.startHandshake()
+                if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)) {
+                    ssl.close()
+                    throw SSLPeerUnverifiedException("Hostname verification failed for $host")
+                }
+                ssl
+            } else {
+                plain
+            }
+
+            val bytes = payload ?: ByteArray(0)
+            val headerBlock = buildString {
+                append("PATCH ").append(requestTarget).append(" HTTP/1.1\r\n")
+                append("Host: ").append(hostHeader).append("\r\n")
+                append("Connection: close\r\n")
+                append("Accept-Encoding: identity\r\n")
+                extraHeaders.forEach { (k, v) ->
+                    append(k.replace("\r", "").replace("\n", ""))
+                        .append(": ")
+                        .append(v.replace("\r", "").replace("\n", ""))
+                        .append("\r\n")
+                }
+                append("Content-Type: ").append(contentType).append("\r\n")
+                append("Content-Length: ").append(bytes.size).append("\r\n")
+                append("\r\n")
+            }
+
+            val out = BufferedOutputStream(sock.getOutputStream())
+            out.write(headerBlock.toByteArray(Charsets.ISO_8859_1))
+            if (bytes.isNotEmpty()) out.write(bytes)
+            out.flush()
+
+            val input = BufferedInputStream(sock.getInputStream())
+            val statusLine = readAsciiLine(input) ?: return HttpResult(code = 0, body = null, error = "Empty HTTP response")
+            val code = statusLine.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
+            val headers = LinkedHashMap<String, String>()
+            while (true) {
+                val line = readAsciiLine(input) ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                }
+            }
+
+            val bodyBytes = readHttpBody(input, code, headers)
+            val text = bodyBytes.toString(Charsets.UTF_8)
+
+            buildHttpResult(
+                code = code,
+                text = text,
+                etag = headers["etag"],
+                retryAfterHeader = headers["retry-after"],
+                remainingHeader = headers["x-ratelimit-remaining"],
+                resetHeader = headers["x-ratelimit-reset"],
+                oauthScopes = headers["x-oauth-scopes"],
+            )
+        } catch (t: Throwable) {
+            HttpResult(code = 0, body = null, error = describe(t, timeoutMs))
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    private fun readAsciiLine(input: BufferedInputStream): String? {
+        val buf = ByteArrayOutputStream()
+        var b = input.read()
+        if (b == -1) return null
+        while (b != -1 && b != '\n'.code) {
+            if (b != '\r'.code) buf.write(b)
+            b = input.read()
+        }
+        return buf.toString(Charsets.ISO_8859_1.name())
+    }
+
+    private fun readHttpBody(input: BufferedInputStream, code: Int, headers: Map<String, String>): ByteArray {
+        if (code == 204 || code == 304) return ByteArray(0)
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        val out = ByteArrayOutputStream()
+        if (isChunked) {
+            while (true) {
+                val sizeLine = readAsciiLine(input)?.trim() ?: break
+                val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+                if (size <= 0) {
+                    while (true) {
+                        val trailer = readAsciiLine(input) ?: break
+                        if (trailer.isEmpty()) break
+                    }
+                    break
+                }
+                val chunk = ByteArray(size)
+                var offset = 0
+                while (offset < size) {
+                    val read = input.read(chunk, offset, size - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                out.write(chunk, 0, offset)
+                readAsciiLine(input)
+            }
+            return out.toByteArray()
+        }
+        val expected = headers["content-length"]?.toIntOrNull()
+        if (expected != null) {
+            if (expected <= 0) return ByteArray(0)
+            val buf = ByteArray(expected)
+            var offset = 0
+            while (offset < expected) {
+                val read = input.read(buf, offset, expected - offset)
+                if (read <= 0) break
+                offset += read
+            }
+            return if (offset == expected) buf else buf.copyOf(offset)
+        }
+        val tmp = ByteArray(4096)
+        while (true) {
+            val read = input.read(tmp)
+            if (read <= 0) break
+            out.write(tmp, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun buildHttpResult(
+        code: Int,
+        text: String?,
+        etag: String?,
+        retryAfterHeader: String?,
+        remainingHeader: String?,
+        resetHeader: String?,
+        oauthScopes: String?,
+    ): HttpResult {
+        // The server puts a human reason in `ERROR\nreason=...`; keep it.
+        val detail = if (code in 200..299 || code == 304) {
+            null
+        } else {
+            text?.lineSequence()
+                ?.firstOrNull { it.startsWith("reason=") }
+                ?.substringAfter('=')
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+        }
+        return HttpResult(
+            code = code,
+            body = if (code in 200..299) text else null,
+            error = detail,
+            etag = etag,
+            retryAfterMs = parseRetryDelayMs(retryAfterHeader, remainingHeader, resetHeader, code),
+            oauthScopes = oauthScopes,
+        )
+    }
+
     private fun parseRetryDelayMs(
-        connection: HttpURLConnection,
+        retryAfterHeader: String?,
+        remainingHeader: String?,
+        resetHeader: String?,
         code: Int,
         nowMs: Long = System.currentTimeMillis(),
     ): Long {
         if (code != 403 && code != 429) return 0L
-        val retryAfterSec = connection.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+        val retryAfterSec = retryAfterHeader?.trim()?.toLongOrNull()
         if (retryAfterSec != null && retryAfterSec > 0L) {
             return (retryAfterSec * 1_000L).coerceAtMost(3_600_000L)
         }
-        val remaining = connection.getHeaderField("X-RateLimit-Remaining")?.trim()?.toIntOrNull()
-        val resetEpochSec = connection.getHeaderField("X-RateLimit-Reset")?.trim()?.toLongOrNull()
+        val remaining = remainingHeader?.trim()?.toIntOrNull()
+        val resetEpochSec = resetHeader?.trim()?.toLongOrNull()
         if ((remaining == 0 || code == 429) && resetEpochSec != null && resetEpochSec > 0L) {
             val delta = resetEpochSec * 1_000L - nowMs
             if (delta > 0L) return delta.coerceAtMost(3_600_000L)

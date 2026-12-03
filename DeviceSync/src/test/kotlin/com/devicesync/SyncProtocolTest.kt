@@ -1,9 +1,12 @@
 package com.devicesync
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.ByteArrayInputStream
+import java.net.InetAddress
 
 class SyncProtocolTest {
 
@@ -88,12 +91,12 @@ class SyncProtocolTest {
     }
 
     @Test
-    fun `server ping and pair enforce protocol and pair code`() {
+    fun `server ping, pair, header auth, and checksum enforcement work securely`() {
         var pairedName: String? = null
         val server = SyncServer(
             preferredPort = 0,
             deviceName = "LivingRoomTV",
-            pairCode = "4321",
+            pairCode = "482913",
             codeExpiresAt = System.currentTimeMillis() + 60_000L,
             onPaired = { name, _ -> pairedName = name },
         )
@@ -105,24 +108,92 @@ class SyncProtocolTest {
             assertTrue(ping.body!!.contains("\"app\":\"DeviceSync\""))
             assertTrue(ping.body!!.contains("\"device\":\"LivingRoomTV\""))
 
-            val wrongProto = SyncHttp.getResult("$base/pair?code=4321&name=Phone&protocol=1")
+            val wrongProto = SyncHttp.getResult("$base/pair?code=482913&name=Phone&protocol=1")
             assertEquals(403, wrongProto.code)
             assertTrue(wrongProto.reason()!!.contains("DeviceSync version"))
 
-            val wrongCode = SyncHttp.getResult("$base/pair?code=9999&name=Phone&protocol=${DeviceSyncPlugin.PROTOCOL_VERSION}")
+            val wrongCode = SyncHttp.getResult("$base/pair?code=999999&name=Phone&protocol=${DeviceSyncPlugin.PROTOCOL_VERSION}")
             assertEquals(403, wrongCode.code)
             assertEquals("wrong code", wrongCode.reason())
 
-            val ok = SyncHttp.getResult("$base/pair?code=4321&name=Pixel+8&protocol=${DeviceSyncPlugin.PROTOCOL_VERSION}")
+            val ok = SyncHttp.getResult("$base/pair?code=482913&name=Pixel+8&protocol=${DeviceSyncPlugin.PROTOCOL_VERSION}")
             assertTrue(ok.ok)
             assertTrue(ok.body!!.contains("token="))
             assertEquals("Pixel 8", pairedName)
 
-            val postResult = SyncHttp.postBytesResult("$base/sync/plugin?token=bad&name=Test", byteArrayOf(1, 2))
-            assertEquals(403, postResult.code)
-            assertEquals("not paired", postResult.reason())
+            val issuedToken = ok.body!!.lines().first { it.startsWith("token=") }.substringAfter('=')
+
+            val missingSha = SyncHttp.postBytesResult(
+                "$base/sync/plugin?name=Test",
+                byteArrayOf(1, 2),
+                headers = mapOf("Authorization" to "Bearer $issuedToken"),
+            )
+            assertEquals(400, missingSha.code)
+            assertEquals("Missing plugin checksum", missingSha.reason())
+
+            val badSha = SyncHttp.postBytesResult(
+                "$base/sync/plugin?name=Test&sha=sha256-deadbeef",
+                byteArrayOf(1, 2),
+                headers = mapOf("Authorization" to "Bearer $issuedToken"),
+            )
+            assertEquals(400, badSha.code)
+            assertEquals("Hash mismatch", badSha.reason())
+
+            val badBearer = SyncHttp.postBytesResult(
+                "$base/sync/plugin?name=Test&sha=sha256-1234",
+                byteArrayOf(1, 2),
+                headers = mapOf("Authorization" to "Bearer wrongtoken"),
+            )
+            assertEquals(403, badBearer.code)
+            assertEquals("not paired", badBearer.reason())
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun `isLocalClientAddress accepts private LAN and rejects public IPs`() {
+        assertTrue(SyncProtocol.isLocalClientAddress(InetAddress.getByName("127.0.0.1")))
+        assertTrue(SyncProtocol.isLocalClientAddress(InetAddress.getByName("192.168.1.50")))
+        assertTrue(SyncProtocol.isLocalClientAddress(InetAddress.getByName("10.0.0.15")))
+        assertTrue(SyncProtocol.isLocalClientAddress(InetAddress.getByName("172.16.4.20")))
+        assertTrue(SyncProtocol.isLocalClientAddress(InetAddress.getByName("fc00::1")))
+        assertFalse(SyncProtocol.isLocalClientAddress(InetAddress.getByName("8.8.8.8")))
+        assertFalse(SyncProtocol.isLocalClientAddress(InetAddress.getByName("1.1.1.1")))
+        assertFalse(SyncProtocol.isLocalClientAddress(null))
+    }
+
+    @Test
+    fun `readHttpHeaders rejects floods past max header lines`() {
+        val spam = buildString {
+            repeat(70) { append("X-Test-$it: val\r\n") }
+            append("\r\n")
+        }
+        assertNull(SyncProtocol.readHttpHeaders(ByteArrayInputStream(spam.toByteArray(Charsets.UTF_8))))
+
+        val valid = "Host: localhost\r\nAuthorization: Bearer abc\r\n\r\n"
+        val parsed = SyncProtocol.readHttpHeaders(ByteArrayInputStream(valid.toByteArray(Charsets.UTF_8)))
+        assertEquals("Bearer abc", parsed?.get("authorization"))
+    }
+
+    @Test
+    fun `wildcard discovery beacon omits account and watch stats`() {
+        val beacon = Beacon(
+            port = 45871,
+            name = "LivingRoomTV",
+            account = "PrivateProfile",
+            accountIndex = 2,
+            history = 42,
+            bookmarks = 19,
+            newestHistory = 1_700_000L,
+            newestBookmark = 1_650_000L,
+        )
+        val wildcard = LanDiscovery.formatBeaconReply(beacon, includeMetadata = false)
+        assertEquals("DEVICESYNC!45871|LivingRoomTV", wildcard)
+        assertFalse(wildcard.contains("PrivateProfile"))
+
+        val withCode = LanDiscovery.formatBeaconReply(beacon, includeMetadata = true)
+        assertTrue(withCode.contains("PrivateProfile"))
+        assertTrue(withCode.contains("|42|19|"))
     }
 }

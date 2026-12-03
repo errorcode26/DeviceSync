@@ -15,6 +15,12 @@ object GitHubJson {
         null
     }
 
+    fun parseArray(text: String): List<Any?>? = try {
+        Parser(text).parseRootArray()
+    } catch (_: Throwable) {
+        null
+    }
+
     fun str(obj: Map<String, Any?>?, key: String): String? = obj?.get(key) as? String
 
     fun bool(obj: Map<String, Any?>?, key: String): Boolean? = obj?.get(key) as? Boolean
@@ -29,18 +35,42 @@ object GitHubJson {
     fun obj(obj: Map<String, Any?>?, key: String): Map<String, Any?>? =
         obj?.get(key) as? Map<String, Any?>
 
+    fun arr(obj: Map<String, Any?>?, key: String): List<Any?>? =
+        obj?.get(key) as? List<Any?>
+
     fun objString(pairs: List<Pair<String, Any?>>): String = buildString {
         append('{')
         pairs.forEachIndexed { index, (k, v) ->
             if (index > 0) append(',')
             append('"').append(SyncProtocol.jsonEscape(k)).append("\":")
-            when (v) {
-                null -> append("null")
-                is Boolean, is Int, is Long -> append(v.toString())
-                else -> append('"').append(SyncProtocol.jsonEscape(v.toString())).append('"')
-            }
+            appendJsonValue(this, v)
         }
         append('}')
+    }
+
+    private fun appendJsonValue(sb: StringBuilder, v: Any?) {
+        when (v) {
+            null -> sb.append("null")
+            is Boolean, is Int, is Long -> sb.append(v.toString())
+            is List<*> -> {
+                sb.append('[')
+                v.forEachIndexed { i, item ->
+                    if (i > 0) sb.append(',')
+                    appendJsonValue(sb, item)
+                }
+                sb.append(']')
+            }
+            is Map<*, *> -> {
+                sb.append('{')
+                v.entries.forEachIndexed { i, (mk, mv) ->
+                    if (i > 0) sb.append(',')
+                    sb.append('"').append(SyncProtocol.jsonEscape(mk.toString())).append("\":")
+                    appendJsonValue(sb, mv)
+                }
+                sb.append('}')
+            }
+            else -> sb.append('"').append(SyncProtocol.jsonEscape(v.toString())).append('"')
+        }
     }
 
     private class Parser(private val s: String) {
@@ -50,6 +80,12 @@ object GitHubJson {
             skipWs()
             if (i >= s.length || s[i] != '{') return null
             return readObject()
+        }
+
+        fun parseRootArray(): List<Any?>? {
+            skipWs()
+            if (i >= s.length || s[i] != '[') return null
+            return readArray()
         }
 
         private fun readValue(): Any? {

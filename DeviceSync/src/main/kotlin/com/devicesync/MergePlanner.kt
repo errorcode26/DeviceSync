@@ -1,0 +1,793 @@
+package com.devicesync
+
+/**
+ * Diff and merge plan computed before mutating CloudStream's DataStore or files on disk.
+ */
+data class MergePlan(
+    val historyWrites: List<HistoryRecord>,
+    val historyDeletes: List<Int>,
+    val bookmarkWrites: List<BookmarkRecord>,
+    val bookmarkDeletes: List<Int>,
+    val pluginsToInstall: List<PluginRecord>,
+    val reposToAdd: List<String>,
+    val historyTombstonesToStore: List<Tombstone>,
+    val bookmarkTombstonesToStore: List<Tombstone>,
+    val historyAdded: Int,
+    val historyUpdated: Int,
+    val bookmarksAdded: Int,
+    val bookmarksUpdated: Int,
+    val watchedWrites: List<WatchedEpisodeRecord> = emptyList(),
+    val watchedDeletes: List<Int> = emptyList(),
+    val episodeProgressWrites: List<EpisodeProgressRecord> = emptyList(),
+    val watchedTombstonesToStore: List<Tombstone> = emptyList(),
+    val watchedAdded: Int = 0,
+    val progressUpdated: Int = 0,
+    val episodeProgressDeletes: List<Int> = emptyList(),
+    val pluginsToDelete: List<String> = emptyList(),
+    val reposToDelete: List<String> = emptyList(),
+    val pluginTombstonesToStore: List<KeyTombstone> = emptyList(),
+    val repoTombstonesToStore: List<KeyTombstone> = emptyList(),
+    val repoWriteTimes: Map<String, Long> = emptyMap(),
+) {
+    val isEmpty: Boolean
+        get() = historyWrites.isEmpty() && historyDeletes.isEmpty() &&
+            bookmarkWrites.isEmpty() && bookmarkDeletes.isEmpty() &&
+            pluginsToInstall.isEmpty() && pluginsToDelete.isEmpty() &&
+            reposToAdd.isEmpty() && reposToDelete.isEmpty() &&
+            watchedWrites.isEmpty() && watchedDeletes.isEmpty() &&
+            episodeProgressWrites.isEmpty() && episodeProgressDeletes.isEmpty()
+}
+
+/**
+ * Merges local and remote snapshots using last-write-wins + tombstones so deletions stick.
+ */
+object MergePlanner {
+
+    /**
+     * Normalizes repo URL wrappers (`cloudstreamrepo://`, `https://cs.repo/?`) and trailing slashes
+     * so equivalent URLs from different clients match cleanly instead of causing fake delete loops.
+     */
+    fun canonicalRepoUrl(raw: String): String {
+        var url = raw.trim()
+        if (url.isEmpty()) return ""
+        val schemePrefix = when {
+            url.startsWith("cloudstreamrepo://", ignoreCase = true) -> "cloudstreamrepo://"
+            url.startsWith("https://cs.repo/?", ignoreCase = true) -> "https://cs.repo/?"
+            url.startsWith("https://cs.repo/", ignoreCase = true) -> "https://cs.repo/"
+            else -> null
+        }
+        if (schemePrefix != null) {
+            url = url.substring(schemePrefix.length)
+            if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+                url = "https://$url"
+            }
+        }
+        val schemeEnd = url.indexOf("://")
+        if (url.endsWith('/') && schemeEnd >= 0 && url.length > schemeEnd + 4) {
+            url = url.trimEnd('/')
+        }
+        return url
+    }
+
+    fun plan(local: SyncPayload, remote: SyncPayload): MergePlan {
+        val hist = planHistory(local, remote)
+        val bmk = planBookmarks(local, remote)
+        val plug = planPlugins(local, remote)
+        val repo = planRepos(local, remote)
+        val wat = planWatched(local, remote)
+        val prog = planEpisodeProgress(local, remote, hist)
+
+        return MergePlan(
+            historyWrites = hist.writes,
+            historyDeletes = hist.deletes,
+            bookmarkWrites = bmk.writes,
+            bookmarkDeletes = bmk.deletes,
+            pluginsToInstall = plug.toInstall,
+            reposToAdd = repo.toAdd,
+            historyTombstonesToStore = hist.tombstonesToStore,
+            bookmarkTombstonesToStore = bmk.tombstonesToStore,
+            historyAdded = hist.added,
+            historyUpdated = hist.updated,
+            bookmarksAdded = bmk.added,
+            bookmarksUpdated = bmk.updated,
+            watchedWrites = wat.writes,
+            watchedDeletes = wat.deletes,
+            episodeProgressWrites = prog.first,
+            watchedTombstonesToStore = wat.tombstonesToStore,
+            watchedAdded = wat.added,
+            progressUpdated = prog.second,
+            episodeProgressDeletes = prog.third,
+            pluginsToDelete = plug.toDelete,
+            reposToDelete = repo.toDelete,
+            pluginTombstonesToStore = plug.tombstonesToStore,
+            repoTombstonesToStore = repo.tombstonesToStore,
+            repoWriteTimes = repo.writeTimes,
+        )
+    }
+
+    private class HistoryPlan(
+        val writes: List<HistoryRecord>,
+        val deletes: List<Int>,
+        val tombstonesToStore: List<Tombstone>,
+        val added: Int,
+        val updated: Int,
+        val suppressed: Set<Int>,
+        val localMap: Map<Int, HistoryRecord>,
+        val incomingMap: Map<Int, HistoryRecord>,
+    )
+
+    private class BookmarkPlan(
+        val writes: List<BookmarkRecord>,
+        val deletes: List<Int>,
+        val tombstonesToStore: List<Tombstone>,
+        val added: Int,
+        val updated: Int,
+    )
+
+    private class PluginPlan(
+        val toInstall: List<PluginRecord>,
+        val toDelete: List<String>,
+        val tombstonesToStore: List<KeyTombstone>,
+    )
+
+    private class RepoPlan(
+        val toAdd: List<String>,
+        val toDelete: List<String>,
+        val tombstonesToStore: List<KeyTombstone>,
+        val writeTimes: Map<String, Long>,
+    )
+
+    private class WatchedPlan(
+        val writes: List<WatchedEpisodeRecord>,
+        val deletes: List<Int>,
+        val tombstonesToStore: List<Tombstone>,
+        val added: Int,
+    )
+
+    private fun planHistory(local: SyncPayload, remote: SyncPayload): HistoryPlan {
+        val localHistory = local.history.associateBy { it.parentId }
+        val localTombs = local.historyTombstones.associateBy { it.id }
+        val remoteTombs = remote.historyTombstones.associateBy { it.id }
+        val incoming = remote.history
+            .groupBy { it.parentId }
+            .mapValues { (_, rows) -> rows.maxByOrNull { it.updateTime }!! }
+
+        val writes = mutableListOf<HistoryRecord>()
+        var added = 0
+        var updated = 0
+        val written = mutableSetOf<Int>()
+        val suppressed = mutableSetOf<Int>()
+
+        incoming.forEach { (id, record) ->
+            val rTomb = remoteTombs[id]
+            val lTomb = localTombs[id]
+            if ((rTomb != null && rTomb.time >= record.updateTime) ||
+                (lTomb != null && lTomb.time >= record.updateTime)
+            ) {
+                // Local or remote deleted this show after the remote timestamp — don't resurrect it.
+                suppressed += id
+                return@forEach
+            }
+
+            val mine = localHistory[id]
+            when {
+                mine == null -> {
+                    writes += record
+                    added++
+                    written += id
+                }
+                record.updateTime > mine.updateTime -> {
+                    writes += record
+                    updated++
+                    written += id
+                }
+            }
+        }
+
+        val deletes = remote.historyTombstones.mapNotNull { tomb ->
+            if (tomb.id in written) return@mapNotNull null
+            val mine = localHistory[tomb.id] ?: return@mapNotNull null
+            if (mine.updateTime <= tomb.time) tomb.id else null
+        }.distinct()
+
+        val live = (localHistory.keys - deletes.toSet()) + written
+        val tombstonesToStore = remote.historyTombstones.filter { it.id !in live }
+
+        return HistoryPlan(writes, deletes, tombstonesToStore, added, updated, suppressed, localHistory, incoming)
+    }
+
+    private fun planBookmarks(local: SyncPayload, remote: SyncPayload): BookmarkPlan {
+        val localBookmarks = local.bookmarks.associateBy { it.id }
+        val localTombs = local.bookmarkTombstones.associateBy { it.id }
+        val remoteTombs = remote.bookmarkTombstones.associateBy { it.id }
+        val incoming = remote.bookmarks
+            .groupBy { it.id }
+            .mapValues { (_, rows) -> rows.maxByOrNull { it.bookmarkedTime }!! }
+
+        val writes = mutableListOf<BookmarkRecord>()
+        var added = 0
+        var updated = 0
+        val written = mutableSetOf<Int>()
+
+        incoming.forEach { (id, record) ->
+            val rTomb = remoteTombs[id]
+            val lTomb = localTombs[id]
+            if ((rTomb != null && rTomb.time >= record.bookmarkedTime) ||
+                (lTomb != null && lTomb.time >= record.bookmarkedTime)
+            ) {
+                return@forEach
+            }
+
+            val mine = localBookmarks[id]
+            when {
+                mine == null -> {
+                    writes += record
+                    added++
+                    written += id
+                }
+                record.bookmarkedTime > mine.bookmarkedTime -> {
+                    writes += record
+                    updated++
+                    written += id
+                }
+            }
+        }
+
+        val deletes = remote.bookmarkTombstones.mapNotNull { tomb ->
+            if (tomb.id in written) return@mapNotNull null
+            val mine = localBookmarks[tomb.id] ?: return@mapNotNull null
+            if (mine.bookmarkedTime <= tomb.time) tomb.id else null
+        }.distinct()
+
+        val live = (localBookmarks.keys - deletes.toSet()) + written
+        val tombstonesToStore = remote.bookmarkTombstones.filter { it.id !in live }
+
+        return BookmarkPlan(writes, deletes, tombstonesToStore, added, updated)
+    }
+
+    private fun planPlugins(local: SyncPayload, remote: SyncPayload): PluginPlan {
+        // Note to self from v23: yes, making plugins add-only turned uninstall into an infinite zombie loop.
+        // Now plugins AND user repos get proper tombstones too so deleted actually stays dead.
+        val localPlugins = local.plugins.associateBy { it.internalName }
+        val localTombs = local.pluginTombstones.associateBy { it.key }
+        val remoteTombs = remote.pluginTombstones.associateBy { it.key }
+        val written = mutableSetOf<String>()
+
+        val toInstall = remote.plugins.filter { candidate ->
+            if (candidate.internalName.equals("DeviceSync", ignoreCase = true)) return@filter false
+            val rTomb = remoteTombs[candidate.internalName]
+            if (rTomb != null && rTomb.time >= candidate.updatedAt) return@filter false
+            val lTomb = localTombs[candidate.internalName]
+            if (lTomb != null && lTomb.time >= candidate.updatedAt) return@filter false
+
+            val mine = localPlugins[candidate.internalName]
+            val install = mine == null || candidate.version > mine.version
+            if (install) written += candidate.internalName
+            install
+        }
+
+        val toDelete = remote.pluginTombstones.mapNotNull { tomb ->
+            if (tomb.key.equals("DeviceSync", ignoreCase = true)) return@mapNotNull null
+            if (tomb.key in written) return@mapNotNull null
+            val mine = localPlugins[tomb.key] ?: return@mapNotNull null
+            if (mine.updatedAt <= tomb.time) tomb.key else null
+        }.distinct()
+
+        val live = (localPlugins.keys - toDelete.toSet()) + written
+        val tombstonesToStore = remote.pluginTombstones.filter { it.key !in live }
+
+        return PluginPlan(toInstall, toDelete, tombstonesToStore)
+    }
+
+    private fun planRepos(local: SyncPayload, remote: SyncPayload): RepoPlan {
+        val localByCanon = linkedMapOf<String, String>()
+        local.repos.forEach { url ->
+            val canon = canonicalRepoUrl(url)
+            if (canon.isNotBlank()) localByCanon.putIfAbsent(canon, url)
+        }
+
+        val localTimes = canonicalTimeMap(local.repoUpdatedAt)
+        val remoteTimes = canonicalTimeMap(remote.repoUpdatedAt)
+        val localTombs = canonicalTombstoneMap(local.repoTombstones)
+        val remoteTombs = canonicalTombstoneMap(remote.repoTombstones)
+
+        val writtenCanons = mutableSetOf<String>()
+        val toAdd = mutableListOf<String>()
+        val writeTimes = linkedMapOf<String, Long>()
+        val seenAddCanons = mutableSetOf<String>()
+
+        remote.repos.forEach { url ->
+            val canon = canonicalRepoUrl(url)
+            if (canon.isBlank() || canon in localByCanon || !seenAddCanons.add(canon)) return@forEach
+            val remoteTime = remoteTimes[canon] ?: 0L
+            val rTomb = remoteTombs[canon]
+            val lTomb = localTombs[canon]
+            if ((rTomb != null && rTomb >= remoteTime) || (lTomb != null && lTomb >= remoteTime)) {
+                return@forEach
+            }
+            val cleaned = url.trim()
+            toAdd += cleaned
+            writtenCanons += canon
+            writeTimes[cleaned] = remoteTime
+        }
+
+        val deletedCanons = mutableSetOf<String>()
+        val toDelete = remote.repoTombstones.mapNotNull { tomb ->
+            val canon = canonicalRepoUrl(tomb.key)
+            if (canon.isBlank() || canon in writtenCanons) return@mapNotNull null
+            val localUrl = localByCanon[canon] ?: return@mapNotNull null
+            val localTime = localTimes[canon] ?: 0L
+            if (localTime <= tomb.time) {
+                deletedCanons += canon
+                localUrl
+            } else {
+                null
+            }
+        }.distinct()
+
+        val liveCanons = (localByCanon.keys - deletedCanons) + writtenCanons
+        val tombstonesToStore = remote.repoTombstones.filter { canonicalRepoUrl(it.key) !in liveCanons }
+
+        return RepoPlan(toAdd, toDelete, tombstonesToStore, writeTimes)
+    }
+
+    private fun canonicalTimeMap(source: Map<String, Long>): Map<String, Long> {
+        if (source.isEmpty()) return emptyMap()
+        val out = linkedMapOf<String, Long>()
+        source.forEach { (key, time) ->
+            val canon = canonicalRepoUrl(key)
+            if (canon.isNotBlank()) out[canon] = maxOf(out[canon] ?: 0L, time)
+        }
+        return out
+    }
+
+    private fun canonicalTombstoneMap(source: List<KeyTombstone>): Map<String, Long> {
+        if (source.isEmpty()) return emptyMap()
+        val out = linkedMapOf<String, Long>()
+        source.forEach { tomb ->
+            val canon = canonicalRepoUrl(tomb.key)
+            if (canon.isNotBlank()) out[canon] = maxOf(out[canon] ?: 0L, tomb.time)
+        }
+        return out
+    }
+
+    private fun planWatched(local: SyncPayload, remote: SyncPayload): WatchedPlan {
+        val localWatched = local.watchedEpisodes.associateBy { it.id }
+        val localTombs = local.watchedTombstones.associateBy { it.id }
+        val remoteTombs = remote.watchedTombstones.associateBy { it.id }
+        val incoming = remote.watchedEpisodes
+            .groupBy { it.id }
+            .mapValues { (_, rows) -> rows.maxByOrNull { it.updatedAt }!! }
+
+        val writes = mutableListOf<WatchedEpisodeRecord>()
+        var added = 0
+        val written = mutableSetOf<Int>()
+
+        incoming.forEach { (id, record) ->
+            val rTomb = remoteTombs[id]
+            val lTomb = localTombs[id]
+            if ((rTomb != null && rTomb.time >= record.updatedAt) ||
+                (lTomb != null && lTomb.time >= record.updatedAt)
+            ) {
+                return@forEach
+            }
+
+            val mine = localWatched[id]
+            if (mine == null) {
+                writes += record
+                added++
+                written += id
+            } else if (record.updatedAt > mine.updatedAt) {
+                // Local is already marked Watched; store the newer timestamp without inflating counts.
+                writes += record
+                written += id
+            }
+        }
+
+        val deletes = remote.watchedTombstones.mapNotNull { tomb ->
+            if (tomb.id in written) return@mapNotNull null
+            val mine = localWatched[tomb.id] ?: return@mapNotNull null
+            if (mine.updatedAt <= tomb.time) tomb.id else null
+        }.distinct()
+
+        val live = (localWatched.keys - deletes.toSet()) + written
+        val tombstonesToStore = remote.watchedTombstones.filter { it.id !in live }
+
+        return WatchedPlan(writes, deletes, tombstonesToStore, added)
+    }
+
+    private fun planEpisodeProgress(
+        local: SyncPayload,
+        remote: SyncPayload,
+        hist: HistoryPlan,
+    ): Triple<List<EpisodeProgressRecord>, Int, List<Int>> {
+        // If a show was removed from Continue Watching (here or on the peer), don't let its episode
+        // resume progress leak back in and make the show look half-watched when opened.
+        val activeHistoryEpisodes = buildSet {
+            (hist.localMap.keys - hist.deletes.toSet()).forEach { id ->
+                hist.localMap[id]?.episodeId?.let { add(it) }
+            }
+            hist.writes.forEach { it.episodeId?.let { ep -> add(ep) } }
+        }
+        val deletedHistoryEpisodes = buildSet {
+            hist.deletes.forEach { id -> hist.localMap[id]?.episodeId?.let { add(it) } }
+            (hist.suppressed + hist.deletes).forEach { id ->
+                hist.incomingMap[id]?.episodeId?.let { add(it) }
+            }
+        } - activeHistoryEpisodes
+
+        val localProgress = local.episodeProgress.associateBy { it.episodeId }
+        val incomingProgress = remote.episodeProgress
+            .filter { it.episodeId !in deletedHistoryEpisodes && it.duration >= 30_000L && it.position >= 0L }
+            .groupBy { it.episodeId }
+            .mapValues { (_, rows) ->
+                rows.maxByOrNull { it.position.toDouble() / it.duration.coerceAtLeast(1L) }!!
+            }
+
+        val writes = mutableListOf<EpisodeProgressRecord>()
+        var updated = 0
+        incomingProgress.forEach { (epId, record) ->
+            val mine = localProgress[epId]
+            if (mine == null) {
+                writes += record
+                updated++
+            } else {
+                val remoteFrac = record.position.toDouble() / record.duration.coerceAtLeast(1L)
+                val localFrac = mine.position.toDouble() / mine.duration.coerceAtLeast(1L)
+                if (remoteFrac > localFrac + 0.005) {
+                    writes += record
+                    updated++
+                }
+            }
+        }
+        val deletes = (localProgress.keys intersect deletedHistoryEpisodes).toList()
+
+        return Triple(writes, updated, deletes)
+    }
+
+    /**
+     * Commutative N-way CRDT join across `base` + any number of `dev_*.ds1` delta payloads.
+     * Applies the exact same last-write-wins + tombstone + progress-fraction rules as [plan].
+     */
+    fun foldSnapshots(docs: List<SyncPayload>): SyncPayload {
+        if (docs.isEmpty()) return SyncPayload()
+        if (docs.size == 1) return docs.first().reconciledCounts()
+
+        val histTombs = maxTombstones(docs) { it.historyTombstones }
+        val (histById, liveHist) = foldRecords(
+            docs = docs,
+            items = { it.history },
+            key = { it.parentId },
+            time = { it.updateTime },
+            tombTime = { histTombs[it.parentId]?.time },
+            isNewer = { cand, cur -> cand.updateTime > cur.updateTime },
+        )
+        val liveHistIds = liveHist.mapTo(HashSet()) { it.parentId }
+        val liveHistEpIds = liveHist.mapNotNullTo(HashSet()) { it.episodeId }
+        val deletedHistEpIds = histById.filterKeys { it !in liveHistIds }
+            .values.mapNotNullTo(HashSet()) { it.episodeId } - liveHistEpIds
+
+        val bmkTombs = maxTombstones(docs) { it.bookmarkTombstones }
+        val (_, liveBmk) = foldRecords(
+            docs = docs,
+            items = { it.bookmarks },
+            key = { it.id },
+            time = { it.bookmarkedTime },
+            tombTime = { bmkTombs[it.id]?.time },
+            isNewer = { cand, cur -> cand.bookmarkedTime > cur.bookmarkedTime },
+        )
+        val liveBmkIds = liveBmk.mapTo(HashSet()) { it.id }
+
+        val watTombs = maxTombstones(docs) { it.watchedTombstones }
+        val (_, liveWat) = foldRecords(
+            docs = docs,
+            items = { it.watchedEpisodes },
+            key = { it.id },
+            time = { it.updatedAt },
+            tombTime = { watTombs[it.id]?.time },
+            isNewer = { cand, cur -> cand.updatedAt > cur.updatedAt },
+        )
+        val liveWatIds = liveWat.mapTo(HashSet()) { it.id }
+
+        val epById = LinkedHashMap<Int, EpisodeProgressRecord>()
+        docs.forEach { doc ->
+            doc.episodeProgress.forEach { row ->
+                if (row.episodeId in deletedHistEpIds || row.duration < 30_000L || row.position < 0L) return@forEach
+                val cur = epById[row.episodeId]
+                if (cur == null || progressFrac(row) > progressFrac(cur)) epById[row.episodeId] = row
+            }
+        }
+
+        val plugTombs = maxKeyTombstones(docs, { it.pluginTombstones }) { it }
+        val (_, livePlug) = foldRecords(
+            docs = docs,
+            items = { it.plugins },
+            key = { it.internalName },
+            time = { it.updatedAt },
+            tombTime = { plugTombs[it.internalName]?.time },
+            isNewer = { cand, cur ->
+                cand.version > cur.version || (cand.version == cur.version && cand.updatedAt > cur.updatedAt)
+            },
+        )
+        val livePlugNames = livePlug.mapTo(HashSet()) { it.internalName }
+
+        val repoTombsByCanon = maxKeyTombstones(docs, { it.repoTombstones }, ::canonicalRepoUrl)
+        val repoByCanon = LinkedHashMap<String, Pair<String, Long>>()
+        docs.forEach { doc ->
+            val timeByCanon = canonicalTimeMap(doc.repoUpdatedAt)
+            doc.repos.forEach { url ->
+                val canon = canonicalRepoUrl(url)
+                if (canon.isBlank()) return@forEach
+                val t = timeByCanon[canon] ?: 0L
+                val cur = repoByCanon[canon]
+                if (cur == null || t > cur.second) repoByCanon[canon] = url to t
+            }
+        }
+        val liveRepoPairs = repoByCanon.filter { (canon, entry) ->
+            (repoTombsByCanon[canon]?.time ?: Long.MIN_VALUE) < entry.second
+        }
+        val liveRepoUpdatedAt = LinkedHashMap<String, Long>()
+        liveRepoPairs.values.forEach { (url, time) -> if (time > 0L) liveRepoUpdatedAt[url] = time }
+        val liveRepoCanons = liveRepoPairs.keys
+
+        val mergedDevices = linkedMapOf<String, DeviceRecord>()
+        docs.forEach { doc ->
+            doc.knownDevices.forEach { dev ->
+                val cur = mergedDevices[dev.deviceId]
+                if (cur == null || dev.lastSeenAt > cur.lastSeenAt) mergedDevices[dev.deviceId] = dev
+            }
+        }
+        val primaryDoc = docs.firstOrNull { it.account.isNotBlank() } ?: docs.first()
+
+        return SyncPayload(
+            device = primaryDoc.device,
+            isNewDevice = false,
+            account = primaryDoc.account,
+            accountIndex = docs.firstOrNull { it.accountIndex >= 0 }?.accountIndex ?: 0,
+            history = liveHist.sortedBy { it.parentId },
+            bookmarks = liveBmk.sortedBy { it.id },
+            plugins = livePlug.sortedBy { it.internalName },
+            repos = liveRepoPairs.values.map { it.first }.sorted(),
+            historyTombstones = histTombs.values.filter { it.id !in liveHistIds },
+            bookmarkTombstones = bmkTombs.values.filter { it.id !in liveBmkIds },
+            watchedEpisodes = liveWat.sortedBy { it.id },
+            episodeProgress = epById.values.sortedBy { it.episodeId },
+            watchedTombstones = watTombs.values.filter { it.id !in liveWatIds },
+            pluginTombstones = plugTombs.values.filter { it.key !in livePlugNames },
+            repoTombstones = repoTombsByCanon.filterKeys { it !in liveRepoCanons }.values.toList(),
+            repoUpdatedAt = liveRepoUpdatedAt,
+            knownDevices = mergedDevices.values.toList(),
+            dbEpoch = docs.maxOf { it.dbEpoch },
+        ).reconciledCounts()
+    }
+
+    /**
+     * Extracts ONLY this device's changes & new tombstones relative to [baseSnapshot], omitting rows
+     * already present at the same or newer version in [peerDeltas] so `dev_<id>.ds1` stays small.
+     */
+    fun computeDeviceDelta(
+        mergedLocal: SyncPayload,
+        baseSnapshot: SyncPayload?,
+        peerDeltas: List<SyncPayload>,
+        localDevice: DeviceRecord,
+        scope: SyncScope,
+        existingSelfDelta: SyncPayload? = null,
+        activeDbEpoch: Long = 0L,
+    ): SyncPayload {
+        val base = baseSnapshot ?: SyncPayload()
+        val peer = foldSnapshots(peerDeltas)
+
+        val deltaHist = deltaEntries(
+            merged = mergedLocal.history,
+            base = base.history,
+            peer = peer.history,
+            enabled = scope.history,
+            fallback = { existingSelfDelta?.history.orEmpty() },
+            key = { it.parentId },
+            aheadOfBase = { h, b -> h != b },
+            aheadOfPeer = { h, p ->
+                h.updateTime > p.updateTime ||
+                    (h.updateTime == p.updateTime && (h.position != p.position || h.episodeId != p.episodeId))
+            },
+        )
+        val deltaBmk = deltaEntries(
+            merged = mergedLocal.bookmarks,
+            base = base.bookmarks,
+            peer = peer.bookmarks,
+            enabled = scope.bookmarks,
+            fallback = { existingSelfDelta?.bookmarks.orEmpty() },
+            key = { it.id },
+            aheadOfBase = { b, baseRow -> b != baseRow },
+            aheadOfPeer = { b, p -> b.bookmarkedTime > p.bookmarkedTime },
+        )
+        val deltaWat = deltaEntries(
+            merged = mergedLocal.watchedEpisodes,
+            base = base.watchedEpisodes,
+            peer = peer.watchedEpisodes,
+            enabled = scope.history,
+            fallback = { existingSelfDelta?.watchedEpisodes.orEmpty() },
+            key = { it.id },
+            aheadOfBase = { w, baseRow -> w.updatedAt > baseRow.updatedAt },
+            aheadOfPeer = { w, p -> w.updatedAt > p.updatedAt },
+        )
+        val deltaEp = deltaEntries(
+            merged = mergedLocal.episodeProgress,
+            base = base.episodeProgress,
+            peer = peer.episodeProgress,
+            enabled = scope.history,
+            fallback = { existingSelfDelta?.episodeProgress.orEmpty() },
+            key = { it.episodeId },
+            aheadOfBase = { ep, b -> progressFrac(ep) > progressFrac(b) + 0.005 },
+            aheadOfPeer = { ep, p -> progressFrac(ep) > progressFrac(p) + 0.005 },
+        )
+        val deltaPlug = deltaEntries(
+            merged = mergedLocal.plugins,
+            base = base.plugins,
+            peer = peer.plugins,
+            enabled = scope.plugins,
+            fallback = { existingSelfDelta?.plugins.orEmpty() },
+            key = { it.internalName },
+            aheadOfBase = { pl, b -> pl.version > b.version || pl.updatedAt > b.updatedAt },
+            aheadOfPeer = { pl, pr -> pl.version > pr.version || pl.updatedAt > pr.updatedAt },
+        )
+
+        val deltaRepos: List<String>
+        val deltaRepoTimes: Map<String, Long>
+        if (scope.plugins) {
+            val baseRepoTimes = canonicalTimeMap(base.repoUpdatedAt)
+            val peerRepoTimes = canonicalTimeMap(peer.repoUpdatedAt)
+            val localRepoTimes = canonicalTimeMap(mergedLocal.repoUpdatedAt)
+            val baseCanons = base.repos.mapTo(HashSet(), ::canonicalRepoUrl)
+            val peerCanons = peer.repos.mapTo(HashSet(), ::canonicalRepoUrl)
+            val selectedRepos = mutableListOf<String>()
+            val selectedTimes = LinkedHashMap<String, Long>()
+            mergedLocal.repos.forEach { url ->
+                val canon = canonicalRepoUrl(url)
+                if (canon.isBlank()) return@forEach
+                val t = localRepoTimes[canon] ?: 0L
+                val aheadOfBase = canon !in baseCanons || t > (baseRepoTimes[canon] ?: 0L)
+                val aheadOfPeer = canon !in peerCanons || t > (peerRepoTimes[canon] ?: 0L)
+                if (aheadOfBase && aheadOfPeer) {
+                    selectedRepos += url
+                    if (t > 0L) selectedTimes[url] = t
+                }
+            }
+            deltaRepos = selectedRepos
+            deltaRepoTimes = selectedTimes
+        } else {
+            deltaRepos = existingSelfDelta?.repos.orEmpty()
+            deltaRepoTimes = existingSelfDelta?.repoUpdatedAt.orEmpty()
+        }
+
+        return SyncPayload(
+            device = localDevice.deviceName,
+            isNewDevice = false,
+            account = mergedLocal.account,
+            accountIndex = mergedLocal.accountIndex,
+            history = deltaHist,
+            bookmarks = deltaBmk,
+            plugins = deltaPlug,
+            repos = deltaRepos,
+            historyTombstones = deltaTombstones(
+                mergedLocal.historyTombstones, base.historyTombstones, peer.historyTombstones,
+                scope.history, { existingSelfDelta?.historyTombstones.orEmpty() }, { it.id }, { it.time },
+            ),
+            bookmarkTombstones = deltaTombstones(
+                mergedLocal.bookmarkTombstones, base.bookmarkTombstones, peer.bookmarkTombstones,
+                scope.bookmarks, { existingSelfDelta?.bookmarkTombstones.orEmpty() }, { it.id }, { it.time },
+            ),
+            watchedEpisodes = deltaWat,
+            episodeProgress = deltaEp,
+            watchedTombstones = deltaTombstones(
+                mergedLocal.watchedTombstones, base.watchedTombstones, peer.watchedTombstones,
+                scope.history, { existingSelfDelta?.watchedTombstones.orEmpty() }, { it.id }, { it.time },
+            ),
+            pluginTombstones = deltaTombstones(
+                mergedLocal.pluginTombstones, base.pluginTombstones, peer.pluginTombstones,
+                scope.plugins, { existingSelfDelta?.pluginTombstones.orEmpty() }, { it.key }, { it.time },
+            ),
+            repoTombstones = deltaTombstones(
+                mergedLocal.repoTombstones, base.repoTombstones, peer.repoTombstones,
+                scope.plugins, { existingSelfDelta?.repoTombstones.orEmpty() }, { canonicalRepoUrl(it.key) }, { it.time },
+            ).filter { canonicalRepoUrl(it.key).isNotBlank() },
+            repoUpdatedAt = deltaRepoTimes,
+            knownDevices = listOf(localDevice),
+            dbEpoch = activeDbEpoch,
+        ).reconciledCounts()
+    }
+
+    private fun progressFrac(row: EpisodeProgressRecord): Double =
+        row.position.toDouble() / row.duration.coerceAtLeast(1L)
+
+    private inline fun <T, K> foldRecords(
+        docs: List<SyncPayload>,
+        items: (SyncPayload) -> List<T>,
+        key: (T) -> K,
+        time: (T) -> Long,
+        tombTime: (T) -> Long?,
+        isNewer: (T, T) -> Boolean,
+    ): Pair<Map<K, T>, List<T>> {
+        val byKey = LinkedHashMap<K, T>()
+        docs.forEach { doc ->
+            items(doc).forEach { row ->
+                val k = key(row)
+                val cur = byKey[k]
+                if (cur == null || isNewer(row, cur)) byKey[k] = row
+            }
+        }
+        val live = byKey.values.filter { row -> (tombTime(row) ?: Long.MIN_VALUE) < time(row) }
+        return byKey to live
+    }
+
+    private inline fun <T, K> deltaEntries(
+        merged: List<T>,
+        base: List<T>,
+        peer: List<T>,
+        enabled: Boolean,
+        fallback: () -> List<T>,
+        key: (T) -> K,
+        aheadOfBase: (T, T) -> Boolean,
+        aheadOfPeer: (T, T) -> Boolean,
+    ): List<T> {
+        if (!enabled) return fallback()
+        val baseMap = base.associateBy(key)
+        val peerMap = peer.associateBy(key)
+        return merged.filter { item ->
+            val k = key(item)
+            val b = baseMap[k]
+            if (b != null && !aheadOfBase(item, b)) return@filter false
+            val p = peerMap[k]
+            p == null || aheadOfPeer(item, p)
+        }
+    }
+
+    private inline fun <T, K> deltaTombstones(
+        merged: List<T>,
+        base: List<T>,
+        peer: List<T>,
+        enabled: Boolean,
+        fallback: () -> List<T>,
+        key: (T) -> K,
+        time: (T) -> Long,
+    ): List<T> {
+        if (!enabled) return fallback()
+        val baseMap = base.associateBy(key)
+        val peerMap = peer.associateBy(key)
+        return merged.filter { tomb ->
+            val k = key(tomb)
+            val t = time(tomb)
+            t > (baseMap[k]?.let(time) ?: -1L) && t > (peerMap[k]?.let(time) ?: -1L)
+        }
+    }
+
+    private inline fun maxTombstones(
+        docs: List<SyncPayload>,
+        selector: (SyncPayload) -> List<Tombstone>,
+    ): Map<Int, Tombstone> {
+        val map = LinkedHashMap<Int, Tombstone>()
+        docs.forEach { doc ->
+            selector(doc).forEach { t ->
+                val cur = map[t.id]
+                if (cur == null || t.time > cur.time) map[t.id] = t
+            }
+        }
+        return map
+    }
+
+    private inline fun maxKeyTombstones(
+        docs: List<SyncPayload>,
+        selector: (SyncPayload) -> List<KeyTombstone>,
+        canonicalize: (String) -> String,
+    ): Map<String, KeyTombstone> {
+        val map = LinkedHashMap<String, KeyTombstone>()
+        docs.forEach { doc ->
+            selector(doc).forEach { t ->
+                val k = canonicalize(t.key)
+                if (k.isBlank()) return@forEach
+                val cur = map[k]
+                if (cur == null || t.time > cur.time) map[k] = t
+            }
+        }
+        return map
+    }
+}

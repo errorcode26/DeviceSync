@@ -872,4 +872,181 @@ class SyncMergeTest {
         assertEquals(listOf("OldExt"), removedTombs)
         assertTrue(addedTombs.isEmpty())
     }
+
+    @Test
+    fun `canonicalRepoUrl matches wrapper and trailing slash variants across delete and reconcile`() {
+        assertEquals("https://example.test/repo", MergePlanner.canonicalRepoUrl("  https://example.test/repo/  "))
+        assertEquals("https://example.test/repo", MergePlanner.canonicalRepoUrl("cloudstreamrepo://example.test/repo/"))
+        assertEquals("https://example.test/repo", MergePlanner.canonicalRepoUrl("https://cs.repo/?https://example.test/repo"))
+
+        // Local has trailing-slash repo; remote deleted non-slash form -> still matches & removes!
+        val local = SyncPayload(
+            repos = listOf("https://example.test/repo/"),
+            repoUpdatedAt = mapOf("https://example.test/repo/" to 2_000L),
+        )
+        val remoteDeleted = SyncPayload(
+            repoTombstones = listOf(KeyTombstone("https://example.test/repo", 8_000L)),
+        )
+        val plan = MergePlanner.plan(local, remoteDeleted)
+        assertEquals(listOf("https://example.test/repo/"), plan.reposToDelete)
+        assertTrue(plan.reposToAdd.isEmpty())
+
+        // Reconciling across URL normalization must keep existing timestamp and emit zero fake deletes.
+        var times = mapOf("https://example.test/repo/" to 2_000L)
+        val addedTombs = mutableListOf<KeyTombstone>()
+        val removedTombs = mutableListOf<String>()
+        SyncEngine.reconcileStringCollection(
+            now = 9_000L,
+            baselineInitialized = true,
+            markBaseline = { },
+            currentTimes = mapOf("https://example.test/repo" to 9_000L),
+            previousTimes = times,
+            existingTombstones = listOf(KeyTombstone("https://example.test/repo/", 5_000L)),
+            setTimes = { times = it },
+            addTombstones = { addedTombs.addAll(it) },
+            removeTombstones = { removedTombs.addAll(it) },
+            canonicalize = MergePlanner::canonicalRepoUrl,
+        )
+        assertEquals(mapOf("https://example.test/repo" to 2_000L), times)
+        assertTrue(addedTombs.isEmpty())
+
+        // Re-adding canonically newer repo clears older differently-formatted tombstone.
+        SyncEngine.reconcileStringCollection(
+            now = 12_000L,
+            baselineInitialized = true,
+            markBaseline = { },
+            currentTimes = mapOf("https://example.test/repo" to 12_000L),
+            previousTimes = emptyMap(),
+            existingTombstones = listOf(KeyTombstone("https://example.test/repo/", 5_000L)),
+            setTimes = { times = it },
+            addTombstones = { addedTombs.addAll(it) },
+            removeTombstones = { removedTombs.addAll(it) },
+            canonicalize = MergePlanner::canonicalRepoUrl,
+        )
+        assertEquals(12_000L, times["https://example.test/repo"])
+        assertEquals(listOf("https://example.test/repo/"), removedTombs)
+    }
+
+    @Test
+    fun `mid-sync local repo delete creates tombstone that prevents remote bounce-back`() {
+        // Simulates two synced devices where Device A already started sync (remote still has Repo R),
+        // then Device A's user deleted Repo R while HTTP was in-flight: once prepareLocal records the
+        // tombstone, buildOutgoingPayload drops Repo R and pushes TR| instead of bouncing it back.
+        val repoUrl = "https://example.test/repo.json"
+        var times = mapOf(repoUrl to 2_000L)
+        val tombstones = mutableListOf<KeyTombstone>()
+
+        SyncEngine.reconcileStringCollection(
+            now = 9_000L,
+            baselineInitialized = true,
+            markBaseline = { },
+            currentTimes = emptyMap(), // User removed Repo R mid-sync
+            previousTimes = times,
+            existingTombstones = emptyList(),
+            setTimes = { times = it },
+            addTombstones = { tombstones.addAll(it) },
+            removeTombstones = { },
+            canonicalize = MergePlanner::canonicalRepoUrl,
+        )
+        assertTrue(times.isEmpty())
+        assertEquals(listOf(KeyTombstone(repoUrl, 9_000L)), tombstones)
+
+        val mergedLocal = SyncPayload(
+            repos = emptyList(),
+            repoTombstones = tombstones,
+        )
+        val staleRemote = SyncPayload(
+            repos = listOf("https://example.test/repo.json/"),
+            repoUpdatedAt = mapOf("https://example.test/repo.json/" to 2_000L),
+        )
+        val outgoing = GitHubSync.buildOutgoingPayload(mergedLocal, staleRemote, SyncScope.ALL)
+        assertTrue(outgoing.repos.isEmpty())
+        assertEquals(tombstones, outgoing.repoTombstones)
+
+        // Device B receiving outgoing removes its live Repo R cleanly.
+        val deviceBPlan = MergePlanner.plan(staleRemote, outgoing)
+        assertEquals(listOf("https://example.test/repo.json/"), deviceBPlan.reposToDelete)
+        assertTrue(deviceBPlan.reposToAdd.isEmpty())
+    }
+
+    @Test
+    fun `foldSnapshots joins base and per-device deltas commutatively with tombstones and progress`() {
+        val base = SyncPayload(
+            account = "Main",
+            accountIndex = 0,
+            history = listOf(history(1, updateTime = 1_000L), history(2, updateTime = 1_000L)),
+            repos = listOf("https://example.test/keep.json", "https://example.test/drop.json"),
+            repoUpdatedAt = mapOf(
+                "https://example.test/keep.json" to 1_000L,
+                "https://example.test/drop.json" to 1_000L,
+            ),
+            episodeProgress = listOf(EpisodeProgressRecord(10, 300_000L, 1_000_000L)),
+        )
+        val phoneDelta = SyncPayload(
+            device = "Phone",
+            history = listOf(history(1, updateTime = 5_000L, name = "Updated Show 1")),
+            episodeProgress = listOf(EpisodeProgressRecord(10, 700_000L, 1_000_000L)),
+        )
+        val tvDelta = SyncPayload(
+            device = "TV",
+            historyTombstones = listOf(Tombstone(2, 4_000L)),
+            repoTombstones = listOf(KeyTombstone("https://example.test/drop.json/", 6_000L)),
+        )
+
+        val foldedAB = MergePlanner.foldSnapshots(listOf(base, phoneDelta, tvDelta))
+        val foldedBA = MergePlanner.foldSnapshots(listOf(tvDelta, base, phoneDelta))
+
+        assertEquals(listOf(1), foldedAB.history.map { it.parentId })
+        assertEquals("Updated Show 1", foldedAB.history.single().name)
+        assertEquals(listOf(Tombstone(2, 4_000L)), foldedAB.historyTombstones)
+        assertEquals(listOf("https://example.test/keep.json"), foldedAB.repos)
+        assertEquals(700_000L, foldedAB.episodeProgress.single().position)
+        assertEquals(foldedAB.history, foldedBA.history)
+        assertEquals(foldedAB.repos, foldedBA.repos)
+        assertEquals(foldedAB.historyTombstones, foldedBA.historyTombstones)
+    }
+
+    @Test
+    fun `computeDeviceDelta emits only local diffs and omits rows already in base or peer deltas`() {
+        val base = SyncPayload(
+            history = listOf(history(1, 1_000L), history(2, 1_000L)),
+            bookmarks = listOf(bookmark(50, 1_000L, "Bmk")),
+            repos = listOf("https://example.test/r1.json", "https://example.test/r2.json"),
+            repoUpdatedAt = mapOf("https://example.test/r1.json" to 1_000L, "https://example.test/r2.json" to 1_000L),
+        )
+        val tvDelta = SyncPayload(
+            history = listOf(history(3, 4_000L)),
+            repos = listOf("https://example.test/r3.json"),
+            repoUpdatedAt = mapOf("https://example.test/r3.json" to 4_000L),
+        )
+        // Phone merged TV's H3 & R3, removed R2, updated H1, and added H4.
+        val mergedPhone = SyncPayload(
+            account = "Main",
+            accountIndex = 0,
+            history = listOf(history(1, 6_000L), history(2, 1_000L), history(3, 4_000L), history(4, 7_000L)),
+            bookmarks = base.bookmarks,
+            repos = listOf("https://example.test/r1.json", "https://example.test/r3.json"),
+            repoUpdatedAt = mapOf(
+                "https://example.test/r1.json" to 1_000L,
+                "https://example.test/r3.json" to 4_000L,
+            ),
+            repoTombstones = listOf(KeyTombstone("https://example.test/r2.json", 6_500L)),
+        )
+        val selfRec = DeviceRecord("h-phone1", "Pixel", 0, "Main", 7_000L)
+
+        val phoneDelta = MergePlanner.computeDeviceDelta(
+            mergedLocal = mergedPhone,
+            baseSnapshot = base,
+            peerDeltas = listOf(tvDelta),
+            localDevice = selfRec,
+            scope = SyncScope.ALL,
+            activeDbEpoch = 99L,
+        )
+
+        assertEquals(listOf(1, 4), phoneDelta.history.map { it.parentId })
+        assertTrue(phoneDelta.bookmarks.isEmpty())
+        assertTrue(phoneDelta.repos.isEmpty())
+        assertEquals(listOf(KeyTombstone("https://example.test/r2.json", 6_500L)), phoneDelta.repoTombstones)
+        assertEquals(99L, phoneDelta.dbEpoch)
+    }
 }

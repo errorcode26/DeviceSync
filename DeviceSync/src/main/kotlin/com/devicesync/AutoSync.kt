@@ -23,22 +23,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Event-driven + foreground keep-fresh background sync for GitHub Cloud Sync:
- * - Priority startup sync (`600ms` after app opens) with non-intrusive status banner.
- * - Foreground keep-fresh ETag `304` poll every `90s` while app is in foreground (`0` primary quota when idle).
- * - Immediate profile-switch sync and per-profile dirty tracking.
- * - Coalesced upstream pushes (`8s` for actions, `25s`–`45s` max-hold during continuous playback,
- *   and `800ms` flush when leaving the app) so continuous playback never starves upstream updates.
+ * Event-driven + adaptive foreground keep-fresh background sync for GitHub Cloud Sync:
+ * - Startup / profile-switch pull with quiet non-spammy top status pill (shown only when data moves or errors).
+ * - Adaptive foreground ETag `304` poll (`45s -> 90s -> 180s -> 300s`, paused during active playback).
+ * - Playback scrobbling on pause/stop (`10s` tick-silence / `800ms` exit flush) + `5m` safety checkpoint
+ *   instead of pushing mid-movie every 25 seconds.
+ * - Same-LAN instant wakeup via UDP nudge (`CloudNudge`, `3s` dedupe).
  */
 object AutoSync {
 
     private const val STARTUP_DELAY_MS = 600L
-    private const val FOREGROUND_POLL_INTERVAL_MS = 20_000L
-    private const val MIN_IDLE_RESUME_MS = 20_000L
+    private val FOREGROUND_POLL_STEPS_MS = longArrayOf(45_000L, 90_000L, 180_000L, 300_000L)
+    private const val MIN_IDLE_RESUME_MS = 30_000L
     private const val NUDGE_DEBOUNCE_MS = 3_000L
-    private const val ACTION_DEBOUNCE_MS = 8_000L
-    private const val PROGRESS_DEBOUNCE_MS = 25_000L
-    private const val MAX_DIRTY_HOLD_MS = 45_000L
+    private const val ACTION_DEBOUNCE_MS = 5_000L
+    private const val PLAYBACK_PAUSE_FLUSH_MS = 10_000L
+    private const val LONG_PLAY_CHECKPOINT_MS = 300_000L
+    private const val PLAYBACK_QUIET_WINDOW_MS = 15_000L
     private const val STOP_FLUSH_DELAY_MS = 800L
 
     private val BACKOFF_MS = longArrayOf(60_000L, 300_000L, 900_000L)
@@ -54,8 +55,7 @@ object AutoSync {
     @Volatile
     private var started = false
 
-    @Volatile
-    private var resumedActivities = 0
+    private val activeActivities = mutableListOf<Activity>()
 
     @Volatile
     private var suppressDepth = 0
@@ -63,9 +63,14 @@ object AutoSync {
     @Volatile
     private var suppressUntilMs = 0L
 
+    @Volatile
+    private var lastPlaybackTickAtMs = 0L
+
     private var lastAttemptByProfile = mutableMapOf<Int, Long>()
     private var dirtyProfiles = mutableSetOf<Int>()
-    private var firstDirtyAtMs = 0L
+    private var discreteDirtySinceMs = 0L
+    private var playbackDirtySinceMs = 0L
+    private var idlePollTier = 0
     private var pendingDueAtMs = Long.MAX_VALUE
     private var pendingShowBanner = false
     private var lastProfileIndex = -1
@@ -87,10 +92,13 @@ object AutoSync {
         if (!isSuppressed()) {
             val active = activeProfileIndex()
             synchronized(stateLock) {
-                if (lastProfileIndex >= 0 && lastProfileIndex != active && firstDirtyAtMs > 0L) {
+                if (lastProfileIndex >= 0 && lastProfileIndex != active &&
+                    (discreteDirtySinceMs > 0L || playbackDirtySinceMs > 0L)
+                ) {
                     dirtyProfiles += lastProfileIndex
                 }
                 lastProfileIndex = active
+                idlePollTier = 0
             }
             scheduleSync(delayMs = STARTUP_DELAY_MS, showBanner = true, forceImmediateWindow = true)
         }
@@ -103,28 +111,46 @@ object AutoSync {
         }
     }
 
+    fun currentResumedActivity(): Activity? = synchronized(stateLock) {
+        activeActivities.lastOrNull { !it.isFinishing && !it.isDestroyed }
+    }
+
+    private fun trackResumedActivity(activity: Activity): Boolean {
+        val wasEmpty = activeActivities.isEmpty()
+        activeActivities.removeAll { it === activity || it.isDestroyed || it.isFinishing }
+        activeActivities.add(activity)
+        return wasEmpty
+    }
+
     fun start(context: Context) {
         if (started) return
         val appCtx = context.applicationContext
         appContext = appCtx
         started = true
-        runCatching { GitHubSync.deviceName(appCtx) }
+        GitHubSync.deviceName(appCtx)
         lastProfileIndex = activeProfileIndex()
 
+        // Plugin loads after MainActivity.onResume() has already fired at cold start; seed it so
+        // foreground keep-fresh polling and CloudNudge work immediately without minimizing first.
+        val currentUi = (CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
+            ?.takeIf { !it.isFinishing && !it.isDestroyed }
         val app = appCtx as? Application
         if (app != null) {
             val cb = object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityResumed(activity: Activity) {
-                    val wasBackground = resumedActivities == 0
-                    resumedActivities++
+                    val wasBackground: Boolean
                     val profile = activeProfileIndex()
+                    synchronized(stateLock) {
+                        wasBackground = trackResumedActivity(activity)
+                        if (wasBackground) idlePollTier = 0
+                    }
                     val now = System.currentTimeMillis()
                     val lastForProfile = synchronized(stateLock) { lastAttemptByProfile[profile] ?: 0L }
                     val cooldown = maxOf(MIN_IDLE_RESUME_MS, currentBackoffMs())
                     if (wasBackground && now - lastForProfile >= cooldown) {
                         scheduleSync(
                             delayMs = STARTUP_DELAY_MS,
-                            showBanner = lastForProfile == 0L,
+                            showBanner = false,
                             forceImmediateWindow = false,
                         )
                     }
@@ -133,8 +159,11 @@ object AutoSync {
                 }
 
                 override fun onActivityPaused(activity: Activity) {
-                    resumedActivities = (resumedActivities - 1).coerceAtLeast(0)
-                    if (resumedActivities == 0) {
+                    val empty = synchronized(stateLock) {
+                        activeActivities.removeAll { it === activity || it.isDestroyed }
+                        activeActivities.isEmpty()
+                    }
+                    if (empty) {
                         stopForegroundPoll()
                         CloudNudge.stopListening()
                     }
@@ -142,8 +171,11 @@ object AutoSync {
 
                 override fun onActivityStopped(activity: Activity) {
                     val profile = activeProfileIndex()
-                    val hasDirty = synchronized(stateLock) { profile in dirtyProfiles }
-                    if (!activity.isChangingConfigurations && resumedActivities == 0 && hasDirty) {
+                    val (empty, hasDirty) = synchronized(stateLock) {
+                        activeActivities.removeAll { it === activity || it.isDestroyed }
+                        activeActivities.isEmpty() to (profile in dirtyProfiles)
+                    }
+                    if (!activity.isChangingConfigurations && empty && hasDirty) {
                         scheduleSync(
                             delayMs = STOP_FLUSH_DELAY_MS,
                             showBanner = false,
@@ -155,10 +187,18 @@ object AutoSync {
                 override fun onActivityCreated(a: Activity, b: Bundle?) {}
                 override fun onActivityStarted(a: Activity) {}
                 override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
-                override fun onActivityDestroyed(a: Activity) {}
+                override fun onActivityDestroyed(a: Activity) {
+                    synchronized(stateLock) { activeActivities.removeAll { it === a || it.isDestroyed } }
+                }
             }
             lifecycleCallbacks = cb
             app.registerActivityLifecycleCallbacks(cb)
+        }
+
+        if (currentUi != null) {
+            synchronized(stateLock) { trackResumedActivity(currentUi) }
+            ensureForegroundPollRunning()
+            startCloudNudge(appCtx)
         }
 
         val prefs = appCtx.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
@@ -192,12 +232,17 @@ object AutoSync {
         runCatching { MainActivity.bookmarksUpdatedEvent += bookmarkListener }
         runCatching { MainActivity.reloadAccountEvent += accountListener }
         runCatching { MainActivity.afterPluginsLoadedEvent += pluginListener }
-        scheduleSync(delayMs = STARTUP_DELAY_MS, showBanner = true, forceImmediateWindow = true)
+        scheduleSync(delayMs = STARTUP_DELAY_MS, showBanner = false, forceImmediateWindow = true)
     }
 
     fun stop() {
         started = false
-        resumedActivities = 0
+        synchronized(stateLock) {
+            activeActivities.clear()
+            idlePollTier = 0
+            discreteDirtySinceMs = 0L
+            playbackDirtySinceMs = 0L
+        }
         SyncStatusBanner.hide()
         stopForegroundPoll()
         CloudNudge.stopListening()
@@ -237,7 +282,8 @@ object AutoSync {
     internal fun endSuppress() {
         synchronized(this) {
             suppressDepth = (suppressDepth - 1).coerceAtLeast(0)
-            suppressUntilMs = System.currentTimeMillis() + 1_500L
+            // Keep brief post-apply window so rapid user taps after refresh still register.
+            suppressUntilMs = System.currentTimeMillis() + 250L
         }
     }
 
@@ -249,7 +295,7 @@ object AutoSync {
         suppressDepth > 0 || System.currentTimeMillis() < suppressUntilMs
 
     private fun activeProfileIndex(): Int =
-        runCatching { DataStoreHelper.selectedKeyIndex }.getOrDefault(0).coerceAtLeast(0)
+        DataStoreHelper.selectedKeyIndex.coerceAtLeast(0)
 
     private fun currentBackoffMs(): Long {
         val fails = consecutiveFailures.get()
@@ -260,20 +306,47 @@ object AutoSync {
     private fun onLocalMutation(isDiscreteAction: Boolean) {
         val now = System.currentTimeMillis()
         val profile = activeProfileIndex()
-        val delay = synchronized(stateLock) {
-            dirtyProfiles += profile
-            if (firstDirtyAtMs == 0L) firstDirtyAtMs = now
-            val holdRemaining = (firstDirtyAtMs + MAX_DIRTY_HOLD_MS - now).coerceAtLeast(0L)
-            val baseDelay = if (isDiscreteAction) ACTION_DEBOUNCE_MS else PROGRESS_DEBOUNCE_MS
-            minOf(baseDelay, holdRemaining)
+        if (isDiscreteAction) {
+            synchronized(stateLock) {
+                dirtyProfiles += profile
+                idlePollTier = 0
+                if (discreteDirtySinceMs == 0L) discreteDirtySinceMs = now
+            }
+            scheduleSync(delayMs = ACTION_DEBOUNCE_MS, showBanner = false, forceImmediateWindow = false)
+            return
         }
-        scheduleSync(delayMs = delay, showBanner = false, forceImmediateWindow = false)
+
+        // Scrobble mode: while player ticks continuously arrive every few seconds, push the 10s
+        // pause/stop detector forward up to a 5-min safety checkpoint instead of pushing mid-scene.
+        val (skipSchedule, delay) = synchronized(stateLock) {
+            lastPlaybackTickAtMs = now
+            dirtyProfiles += profile
+            idlePollTier = 0
+            if (playbackDirtySinceMs == 0L) playbackDirtySinceMs = now
+            if (discreteDirtySinceMs > 0L && pendingRunnable != null) {
+                true to 0L
+            } else {
+                val pauseDueAt = now + PLAYBACK_PAUSE_FLUSH_MS
+                val checkpointDueAt = playbackDirtySinceMs + LONG_PLAY_CHECKPOINT_MS
+                val desiredDelay = (minOf(pauseDueAt, checkpointDueAt) - now).coerceAtLeast(0L)
+                false to desiredDelay
+            }
+        }
+        if (!skipSchedule) {
+            scheduleSync(
+                delayMs = delay,
+                showBanner = false,
+                forceImmediateWindow = false,
+                slidePlaybackDeadline = true,
+            )
+        }
     }
 
     private fun scheduleSync(
         delayMs: Long,
         showBanner: Boolean,
         forceImmediateWindow: Boolean,
+        slidePlaybackDeadline: Boolean = false,
     ) {
         if (!started) return
         val ctx = appContext ?: return
@@ -286,9 +359,12 @@ object AutoSync {
 
         synchronized(stateLock) {
             if (showBanner) pendingShowBanner = true
-            // Keep earlier deadline if already queued sooner (prevents continuous playback from starving pushes).
-            if (!forceImmediateWindow && pendingRunnable != null && pendingDueAtMs <= desiredDueAt) {
-                return
+            if (pendingRunnable != null && !forceImmediateWindow) {
+                if (slidePlaybackDeadline) {
+                    if (pendingDueAtMs <= now + 1_500L || discreteDirtySinceMs > 0L) return
+                } else if (pendingDueAtMs <= desiredDueAt) {
+                    return
+                }
             }
             pendingDueAtMs = desiredDueAt
         }
@@ -301,26 +377,36 @@ object AutoSync {
 
     private fun ensureForegroundPollRunning() {
         if (!started || foregroundPollRunnable != null) return
+        val stepDelay = synchronized(stateLock) {
+            FOREGROUND_POLL_STEPS_MS[idlePollTier.coerceIn(0, FOREGROUND_POLL_STEPS_MS.lastIndex)]
+        }
         val ticker = object : Runnable {
             override fun run() {
                 foregroundPollRunnable = null
-                if (!started || resumedActivities <= 0) return
+                val hasActiveUi = synchronized(stateLock) { activeActivities.isNotEmpty() }
+                if (!started || !hasActiveUi) return
                 val ctx = appContext ?: return
                 if (GitHubSync.isAutoSyncEnabled(ctx)) {
                     startCloudNudge(ctx)
                     val profile = activeProfileIndex()
                     val now = System.currentTimeMillis()
-                    val lastForProfile = synchronized(stateLock) { lastAttemptByProfile[profile] ?: 0L }
-                    val minGap = maxOf(FOREGROUND_POLL_INTERVAL_MS, currentBackoffMs())
-                    if (now - lastForProfile >= minGap && !inFlight.get()) {
-                        scheduleSync(delayMs = 0L, showBanner = false, forceImmediateWindow = true)
+                    val isPlayingActively = (now - lastPlaybackTickAtMs) < PLAYBACK_QUIET_WINDOW_MS
+                    if (!isPlayingActively) {
+                        val (lastForProfile, currentStepDelay) = synchronized(stateLock) {
+                            (lastAttemptByProfile[profile] ?: 0L) to
+                                FOREGROUND_POLL_STEPS_MS[idlePollTier.coerceIn(0, FOREGROUND_POLL_STEPS_MS.lastIndex)]
+                        }
+                        val minGap = maxOf(currentStepDelay, currentBackoffMs())
+                        if (now - lastForProfile >= minGap && !inFlight.get()) {
+                            scheduleSync(delayMs = 0L, showBanner = false, forceImmediateWindow = true)
+                        }
                     }
                 }
                 ensureForegroundPollRunning()
             }
         }
         foregroundPollRunnable = ticker
-        handler.postDelayed(ticker, FOREGROUND_POLL_INTERVAL_MS)
+        handler.postDelayed(ticker, stepDelay)
     }
 
     private fun stopForegroundPoll() {
@@ -339,14 +425,16 @@ object AutoSync {
     }
 
     private fun onCloudNudge(nudgeProfile: Int) {
-        if (!started || resumedActivities <= 0) return
+        val hasActiveUi = synchronized(stateLock) { activeActivities.isNotEmpty() }
+        if (!started || !hasActiveUi) return
         if (nudgeProfile != activeProfileIndex()) return
         val now = System.currentTimeMillis()
         synchronized(stateLock) {
             if (now - lastNudgeAcceptedAtMs < NUDGE_DEBOUNCE_MS) return
             lastNudgeAcceptedAtMs = now
+            idlePollTier = 0
         }
-        scheduleSync(delayMs = 250L, showBanner = true, forceImmediateWindow = true)
+        scheduleSync(delayMs = 250L, showBanner = false, forceImmediateWindow = true)
     }
 
     private fun runInBackground(context: Context) {
@@ -371,16 +459,17 @@ object AutoSync {
 
         synchronized(stateLock) {
             dirtyProfiles.remove(profile)
-            firstDirtyAtMs = 0L
+            discreteDirtySinceMs = 0L
+            playbackDirtySinceMs = 0L
             lastAttemptByProfile[profile] = now
         }
 
         val activeUi = {
-            (CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
+            (currentResumedActivity() ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
                 ?.takeIf { !it.isDestroyed && !it.isFinishing }
         }
         if (showBanner) {
-            SyncStatusBanner.show(activeUi(), "Syncing cloud...", inProgress = true)
+            SyncStatusBanner.show(activeUi(), "Switching profile sync...", inProgress = true, autoHideMs = 4_000L)
         }
 
         Thread {
@@ -396,16 +485,26 @@ object AutoSync {
                 )
                 if (res.ok) {
                     consecutiveFailures.set(0)
-                    if (showBanner) {
-                        val ms = if (res.localChangeCount > 0) 2_200L else 1_200L
-                        SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = ms)
-                    } else if (res.localChangeCount > 0) {
-                        // Upstream brought new updates while sitting on Home/Library: give brief subtle notice.
-                        SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 2_000L)
+                    val changed = res.localChangeCount > 0 || res.pushed
+                    synchronized(stateLock) {
+                        idlePollTier = if (changed) {
+                            0
+                        } else {
+                            (idlePollTier + 1).coerceAtMost(FOREGROUND_POLL_STEPS_MS.lastIndex)
+                        }
+                    }
+                    val playingNow = (System.currentTimeMillis() - lastPlaybackTickAtMs) < PLAYBACK_QUIET_WINDOW_MS
+                    when {
+                        res.localChangeCount > 0 ->
+                            SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 2_200L)
+                        res.pushed && !playingNow ->
+                            SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_600L)
+                        showBanner ->
+                            SyncStatusBanner.show(activeUi(), res.shortBannerText(), inProgress = false, autoHideMs = 1_000L)
                     }
                 } else {
-                    consecutiveFailures.incrementAndGet()
-                    if (showBanner) {
+                    val fails = consecutiveFailures.incrementAndGet()
+                    if (showBanner || fails == 1) {
                         SyncStatusBanner.show(
                             activeUi(),
                             res.shortBannerText(),
@@ -415,16 +514,16 @@ object AutoSync {
                         )
                     }
                 }
-            } catch (_: Throwable) {
-                consecutiveFailures.incrementAndGet()
-                if (showBanner) SyncStatusBanner.hide()
+            } catch (_: Exception) {
+                val fails = consecutiveFailures.incrementAndGet()
+                if (showBanner || fails == 1) SyncStatusBanner.hide()
             } finally {
                 synchronized(stateLock) {
                     shouldRescheduleDirty = activeProfileIndex() in dirtyProfiles
                 }
                 inFlight.set(false)
                 if (shouldRescheduleDirty && started) {
-                    scheduleSync(delayMs = ACTION_DEBOUNCE_MS, showBanner = false, forceImmediateWindow = true)
+                    scheduleSync(delayMs = ACTION_DEBOUNCE_MS, showBanner = false, forceImmediateWindow = false)
                 }
             }
         }.apply {

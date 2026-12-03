@@ -61,7 +61,7 @@ private fun WifiHomeContent(
         Row(Modifier.fillMaxWidth()) {
             ActionCard(
                 title = "Host this device",
-                subtitle = "Show 4-digit pairing code",
+                subtitle = "Show 6-digit pairing code",
                 badge = "HOST",
                 modifier = Modifier.fillMaxWidth(0.49f).focusRequester(firstFocus),
             ) { controller.hostWifi() }
@@ -76,7 +76,7 @@ private fun WifiHomeContent(
     } else {
         ActionCard(
             title = "Host this device",
-            subtitle = "Show 4-digit pairing code",
+            subtitle = "Show 6-digit pairing code",
             badge = "HOST",
             modifier = Modifier.focusRequester(firstFocus),
         ) { controller.hostWifi() }
@@ -138,12 +138,12 @@ private fun WifiHostContent(state: UiState, controller: SyncUiController) {
             Label("Enter this code on the other device", 13.sp, MUTED)
             Spacer(Modifier.height(8.dp))
             BasicText(
-                text = state.hostCode ?: "----",
+                text = state.hostCode ?: "------",
                 style = TextStyle(
                     color = if (state.codeExpired) WARN else ACCENT,
-                    fontSize = 50.sp,
+                    fontSize = 40.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 12.sp,
+                    letterSpacing = 8.sp,
                     textAlign = TextAlign.Center,
                 ),
             )
@@ -223,7 +223,7 @@ private fun WifiJoinContent(state: UiState, controller: SyncUiController) {
         value = state.code,
         enabled = !state.busy,
         onValueChange = controller::setCode,
-        onDone = { if (state.code.length == 4 && !state.busy) controller.joinWifi() },
+        onDone = { if (state.code.length == SyncSession.PAIR_CODE_LENGTH && !state.busy) controller.joinWifi() },
         modifier = Modifier.focusRequester(field),
     )
 
@@ -232,7 +232,7 @@ private fun WifiJoinContent(state: UiState, controller: SyncUiController) {
         ErrorHandlerBanner(
             error = err,
             primaryActionLabel = "Retry",
-            onPrimaryAction = { if (state.code.length == 4 && !state.busy) controller.joinWifi() },
+            onPrimaryAction = { if (state.code.length == SyncSession.PAIR_CODE_LENGTH && !state.busy) controller.joinWifi() },
             onDismiss = controller::clearWifiError,
         )
         Spacer(Modifier.height(10.dp))
@@ -243,7 +243,7 @@ private fun WifiJoinContent(state: UiState, controller: SyncUiController) {
         Spacer(Modifier.height(8.dp))
     }
 
-    BigButton("Connect", enabled = state.code.length == 4 && !state.busy) { controller.joinWifi() }
+    BigButton("Connect", enabled = state.code.length == SyncSession.PAIR_CODE_LENGTH && !state.busy) { controller.joinWifi() }
     Spacer(Modifier.height(8.dp))
     BigButton("Cancel", primary = false, enabled = !state.busy) { controller.wifiHome() }
 
@@ -258,7 +258,7 @@ private fun WifiJoinContent(state: UiState, controller: SyncUiController) {
             placeholder = "192.168.1.50",
             keyboardType = KeyboardType.Uri,
             onValueChange = controller::setAddress,
-            onDone = { if (state.code.length == 4 && !state.busy) controller.joinWifi() },
+            onDone = { if (state.code.length == SyncSession.PAIR_CODE_LENGTH && !state.busy) controller.joinWifi() },
         )
     }
 }

@@ -2,62 +2,19 @@ package com.devicesync
 
 import android.app.Activity
 import android.content.Context
+import android.content.SharedPreferences
 import android.provider.Settings
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import java.net.NetworkInterface
-import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * GitHub Device Flow authentication + private repository (`cloudstream-devicesync-data`)
- * cloud sync. Uses ETag (`304 Not Modified`) checks and read-merge-write semantics so
- * multiple devices can sync asynchronously without spamming API limits or overwriting each other.
+ * Coordinates GitHub cloud sync across profiles and devices while delegating
+ * auth ([GitHubAuth]) and repository storage ([GitHubRepoStore]) to dedicated helpers.
  */
 object GitHubSync {
-
-    val CLIENT_ID: String get() = BuildConfig.GITHUB_CLIENT_ID
-    const val REPO_NAME = "cloudstream-devicesync-data"
-    const val VERIFICATION_URL = "https://github.com/login/device"
-    const val PAT_NEW_URL = "https://github.com/settings/tokens/new?description=CloudStream%20DeviceSync&scopes=repo"
-    const val PAT_MANAGE_URL = "https://github.com/settings/tokens"
-
-    val hasDeviceFlowClient: Boolean get() = CLIENT_ID.isNotBlank()
-
-    /**
-     * Builds a token-creation URL with a unique description (`CloudStream DeviceSync - <Device> (<tag>)`)
-     * so creating a token on a second device never hits GitHub's "Description has already been taken" error.
-     */
-    fun patNewUrl(
-        deviceName: String = "",
-        tag: String = LocalTokenDropServer.generateSecret(4),
-    ): String {
-        val cleanedDev = deviceName.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(24)
-        val cleanedTag = tag.trim().take(8).ifBlank { LocalTokenDropServer.generateSecret(4) }
-        val desc = if (cleanedDev.isNotBlank()) {
-            "CloudStream DeviceSync - $cleanedDev ($cleanedTag)"
-        } else {
-            "CloudStream DeviceSync ($cleanedTag)"
-        }
-        val encoded = URLEncoder.encode(desc, "UTF-8").replace("+", "%20")
-        return "https://github.com/settings/tokens/new?description=$encoded&scopes=repo"
-    }
-
-    private const val PREFS = "devicesync_github"
-    private const val PREFS_IDENTITY = "devicesync_identity"
-    private const val KEY_TOKEN = "token"
-    private const val KEY_USER = "username"
-    private const val KEY_REPO = "repo_full_name"
-    private const val KEY_AUTO_SYNC = "auto_sync"
-    private const val KEY_AUTO_SYNC_PLUGINS = "auto_sync_plugins"
-    private const val KEY_DEVICE_ID = "device_id"
-    private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
-    private const val KEY_LEGACY_DEVICE_ID = "legacy_device_id"
-    private const val KEY_RATE_LIMIT_UNTIL = "rate_limit_until_ms"
-
-    private class ConflictException(msg: String) : IllegalStateException(msg)
-    private class NotFoundPushException(msg: String) : IllegalStateException(msg)
 
     private val syncLock get() = SyncEngine.stateLock
 
@@ -92,6 +49,8 @@ object GitHubSync {
         val lastSyncAt: Long,
         val autoSyncPlugins: Boolean = true,
         val lastSyncError: String? = null,
+        val commitSquashEvery: Int = GitHubAuth.DEFAULT_SQUASH_EVERY,
+        val pushesSinceSquash: Int = 0,
     )
 
     data class RemoteSnapshot(
@@ -110,48 +69,55 @@ object GitHubSync {
     }
 
     fun accountState(context: Context): AccountState {
-        val prefs = prefs(context)
-        val token = prefs.getString(KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
+        val prefs = GitHubAuth.prefs(context)
+        val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
         val accountIdx = DataStoreHelper.selectedKeyIndex
         return AccountState(
             signedIn = token != null,
-            username = prefs.getString(KEY_USER, null),
-            repoFullName = prefs.getString(KEY_REPO, null),
-            autoSync = prefs.getBoolean(KEY_AUTO_SYNC, true),
+            username = prefs.getString(GitHubAuth.KEY_USER, null),
+            repoFullName = prefs.getString(GitHubAuth.KEY_REPO, null),
+            autoSync = prefs.getBoolean(GitHubAuth.KEY_AUTO_SYNC, true),
             lastSyncAt = prefs.getLong("last_sync_at_$accountIdx", 0L),
-            autoSyncPlugins = prefs.getBoolean(KEY_AUTO_SYNC_PLUGINS, true),
+            autoSyncPlugins = prefs.getBoolean(GitHubAuth.KEY_AUTO_SYNC_PLUGINS, true),
             lastSyncError = prefs.getString("last_sync_error_$accountIdx", null),
+            commitSquashEvery = prefs.getInt(GitHubAuth.KEY_SQUASH_EVERY, GitHubAuth.DEFAULT_SQUASH_EVERY),
+            pushesSinceSquash = prefs.getInt(GitHubAuth.KEY_PUSH_COUNT, 0),
         )
     }
 
     fun setAutoSync(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_AUTO_SYNC, enabled).apply()
+        GitHubAuth.prefs(context).edit().putBoolean(GitHubAuth.KEY_AUTO_SYNC, enabled).apply()
     }
 
     fun setAutoSyncPlugins(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_AUTO_SYNC_PLUGINS, enabled).apply()
+        GitHubAuth.prefs(context).edit().putBoolean(GitHubAuth.KEY_AUTO_SYNC_PLUGINS, enabled).apply()
+    }
+
+    fun setCommitSquashEvery(context: Context, every: Int) {
+        val normalized = if (every <= 0) 0 else every
+        GitHubAuth.prefs(context).edit().putInt(GitHubAuth.KEY_SQUASH_EVERY, normalized).apply()
     }
 
     fun isSignedIn(context: Context): Boolean =
-        !prefs(context).getString(KEY_TOKEN, null).isNullOrBlank()
+        !GitHubAuth.prefs(context).getString(GitHubAuth.KEY_TOKEN, null).isNullOrBlank()
 
     fun isAutoSyncEnabled(context: Context): Boolean =
-        isSignedIn(context) && prefs(context).getBoolean(KEY_AUTO_SYNC, true)
+        isSignedIn(context) && GitHubAuth.prefs(context).getBoolean(GitHubAuth.KEY_AUTO_SYNC, true)
 
     fun isAutoSyncPluginsEnabled(context: Context): Boolean =
-        isAutoSyncEnabled(context) && prefs(context).getBoolean(KEY_AUTO_SYNC_PLUGINS, true)
+        isAutoSyncEnabled(context) && GitHubAuth.prefs(context).getBoolean(GitHubAuth.KEY_AUTO_SYNC_PLUGINS, true)
 
     /**
      * Permanent per-device hardware hash (`h-...`) stored outside signed-out prefs so Sign-Out,
      * cache clears, and app reinstalls deduplicate cleanly without leaving ghost entries.
      */
     fun deviceId(context: Context): String {
-        val idStore = identityPrefs(context)
-        val existing = idStore.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+        val idStore = GitHubAuth.identityPrefs(context)
+        val existing = idStore.getString(GitHubAuth.KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
         if (existing != null && existing.startsWith(DeviceRecord.HW_ID_PREFIX)) return existing
 
-        val legacyStore = prefs(context)
-        val oldId = existing ?: legacyStore.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+        val legacyStore = GitHubAuth.prefs(context)
+        val oldId = existing ?: legacyStore.getString(GitHubAuth.KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
 
         val hardwareSeed = hardwareFingerprint(context)
         val resolved = if (hardwareSeed != null) {
@@ -165,23 +131,21 @@ object GitHubSync {
                 ).take(10)
         }
 
-        val edit = idStore.edit().putString(KEY_DEVICE_ID, resolved)
+        val edit = idStore.edit().putString(GitHubAuth.KEY_DEVICE_ID, resolved)
         if (oldId != null && oldId != resolved) {
-            edit.putString(KEY_LEGACY_DEVICE_ID, oldId)
+            edit.putString(GitHubAuth.KEY_LEGACY_DEVICE_ID, oldId)
         }
         edit.apply()
-        if (legacyStore.contains(KEY_DEVICE_ID)) {
-            legacyStore.edit().remove(KEY_DEVICE_ID).apply()
+        if (legacyStore.contains(GitHubAuth.KEY_DEVICE_ID)) {
+            legacyStore.edit().remove(GitHubAuth.KEY_DEVICE_ID).apply()
         }
         return resolved
     }
 
     private fun hardwareFingerprint(context: Context): String? {
-        val androidId = runCatching {
-            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull()?.trim()?.takeIf {
-            it.isNotBlank() && !it.equals("9774d56d682e549c", ignoreCase = true)
-        }
+        val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !it.equals("9774d56d682e549c", ignoreCase = true) }
         if (androidId != null) return "aid:$androidId"
 
         val mac = runCatching {
@@ -189,7 +153,7 @@ object GitHubSync {
                 .orEmpty()
                 .filter { !it.isLoopback }
                 .mapNotNull { iface ->
-                    val bytes = runCatching { iface.hardwareAddress }.getOrNull() ?: return@mapNotNull null
+                    val bytes = iface.hardwareAddress ?: return@mapNotNull null
                     val hex = bytes.joinToString(":") { "%02x".format(it) }
                     hex.takeIf { hex.isNotBlank() && hex != "02:00:00:00:00:00" && hex != "00:00:00:00:00:00" }
                 }
@@ -199,13 +163,13 @@ object GitHubSync {
     }
 
     fun customDeviceName(context: Context): String =
-        identityPrefs(context).getString(KEY_CUSTOM_DEVICE_NAME, null)?.trim().orEmpty()
+        GitHubAuth.identityPrefs(context).getString(GitHubAuth.KEY_CUSTOM_DEVICE_NAME, null)?.trim().orEmpty()
 
     fun setCustomDeviceName(context: Context, name: String) {
         val cleaned = name.trim().take(28)
-        val edit = identityPrefs(context).edit()
-        if (cleaned.isBlank()) edit.remove(KEY_CUSTOM_DEVICE_NAME)
-        else edit.putString(KEY_CUSTOM_DEVICE_NAME, cleaned)
+        val edit = GitHubAuth.identityPrefs(context).edit()
+        if (cleaned.isBlank()) edit.remove(GitHubAuth.KEY_CUSTOM_DEVICE_NAME)
+        else edit.putString(GitHubAuth.KEY_CUSTOM_DEVICE_NAME, cleaned)
         edit.apply()
         SyncSession.customDeviceName = cleaned.ifBlank { null }
     }
@@ -217,22 +181,22 @@ object GitHubSync {
     }
 
     private fun legacyDeviceIds(context: Context): Set<String> =
-        identityPrefs(context).getString(KEY_LEGACY_DEVICE_ID, null)
+        GitHubAuth.identityPrefs(context).getString(GitHubAuth.KEY_LEGACY_DEVICE_ID, null)
             ?.takeIf { it.isNotBlank() }
             ?.let { setOf(it) }
             ?: emptySet()
 
     fun currentUsername(context: Context): String? =
-        prefs(context).getString(KEY_USER, null)?.takeIf { it.isNotBlank() }
+        GitHubAuth.prefs(context).getString(GitHubAuth.KEY_USER, null)?.takeIf { it.isNotBlank() }
 
     fun rateLimitedUntilMs(context: Context): Long =
-        prefs(context).getLong(KEY_RATE_LIMIT_UNTIL, 0L)
+        GitHubAuth.prefs(context).getLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, 0L)
 
     fun localProfiles(context: Context): List<ProfileSyncInfo> {
-        val store = prefs(context)
-        val accounts = runCatching { DataStoreHelper.getAccounts(context) }.getOrElse { emptyList() }
+        val store = GitHubAuth.prefs(context)
+        val accounts = DataStoreHelper.getAccounts(context)
         if (accounts.isEmpty()) {
-            val idx = runCatching { DataStoreHelper.selectedKeyIndex }.getOrDefault(0).coerceAtLeast(0)
+            val idx = DataStoreHelper.selectedKeyIndex.coerceAtLeast(0)
             return listOf(
                 ProfileSyncInfo(
                     accountIndex = idx,
@@ -253,21 +217,18 @@ object GitHubSync {
         }
     }
 
-    /** Switches the active CloudStream profile safely without popping external toasts. */
+    /** Switches the active CloudStream profile cleanly without external toast popups. */
     fun switchProfile(context: Context, targetIndex: Int): Boolean {
-        val accounts = runCatching { DataStoreHelper.getAccounts(context) }.getOrElse { emptyList() }
-        val target = accounts.firstOrNull { it.keyIndex == targetIndex } ?: return false
-        return runCatching {
-            AutoSync.suppressChanges {
-                DataStoreHelper.setAccount(target, false)
-            }
-            true
-        }.getOrDefault(false)
+        val target = DataStoreHelper.getAccounts(context).firstOrNull { it.keyIndex == targetIndex } ?: return false
+        AutoSync.suppressChanges {
+            DataStoreHelper.setAccount(target, false)
+        }
+        return true
     }
 
     /**
-     * Explicitly syncs all local CloudStream profiles in one foreground pass while holding
-     * [syncLock], restoring the originally active profile index afterward cleanly.
+     * Syncs all local CloudStream profiles in one foreground pass under [syncLock]
+     * and restores the originally active profile afterward.
      */
     fun syncAllProfiles(
         context: Context,
@@ -288,7 +249,7 @@ object GitHubSync {
             )
         }
 
-        val originalIdx = runCatching { DataStoreHelper.selectedKeyIndex }.getOrDefault(0)
+        val originalIdx = DataStoreHelper.selectedKeyIndex
         var totalHistAdd = 0
         var totalHistUpd = 0
         var totalHistDel = 0
@@ -296,7 +257,9 @@ object GitHubSync {
         var totalBmkUpd = 0
         var totalBmkDel = 0
         var totalPlug = 0
+        var totalPlugDel = 0
         var totalRepo = 0
+        var totalRepoDel = 0
         var totalWatchAdd = 0
         var totalWatchDel = 0
         var totalProg = 0
@@ -326,7 +289,9 @@ object GitHubSync {
                     totalBmkUpd += res.bookmarksUpdated
                     totalBmkDel += res.bookmarksDeleted
                     totalPlug += res.pluginsInstalled
+                    totalPlugDel += res.pluginsDeleted
                     totalRepo += res.reposAdded
+                    totalRepoDel += res.reposDeleted
                     totalWatchAdd += res.watchedAdded
                     totalWatchDel += res.watchedDeleted
                     totalProg += res.progressUpdated
@@ -342,11 +307,11 @@ object GitHubSync {
 
         val totalChanges = totalHistAdd + totalHistUpd + totalHistDel +
             totalBmkAdd + totalBmkUpd + totalBmkDel +
-            totalPlug + totalRepo + totalWatchAdd + totalWatchDel + totalProg
+            totalPlug + totalPlugDel + totalRepo + totalRepoDel +
+            totalWatchAdd + totalWatchDel + totalProg
         if (totalChanges > 0) {
             AutoSync.suppressChanges {
-                activity?.runOnUiThread { SyncData.refreshApp() }
-                    ?: runCatching { SyncData.refreshApp() }
+                activity?.runOnUiThread { SyncData.refreshApp() } ?: SyncData.refreshApp()
             }
         }
 
@@ -362,7 +327,9 @@ object GitHubSync {
             bookmarksUpdated = totalBmkUpd,
             bookmarksDeleted = totalBmkDel,
             pluginsInstalled = totalPlug,
+            pluginsDeleted = totalPlugDel,
             reposAdded = totalRepo,
+            reposDeleted = totalRepoDel,
             errors = errors,
             watchedAdded = totalWatchAdd,
             watchedDeleted = totalWatchDel,
@@ -370,436 +337,114 @@ object GitHubSync {
         )
     }
 
-    fun signOut(context: Context) {
-        val store = prefs(context)
-        val auto = store.getBoolean(KEY_AUTO_SYNC, true)
-        val autoPlugins = store.getBoolean(KEY_AUTO_SYNC_PLUGINS, true)
-        store.edit()
-            .clear()
-            .putBoolean(KEY_AUTO_SYNC, auto)
-            .putBoolean(KEY_AUTO_SYNC_PLUGINS, autoPlugins)
-            .apply()
-    }
-
-    // ------------------------------------------------------------------ auth
-
-    fun startDeviceFlow(
-        authBaseUrl: String = "https://github.com",
-    ): Result<DeviceFlowSession> {
-        val clientId = CLIENT_ID
-        if (clientId.isBlank()) {
-            return Result.failure(
-                IllegalStateException(
-                    "Quick GitHub login is not configured in this build. Use Sign in with Personal Token below."
-                )
-            )
-        }
-        val body = GitHubJson.objString(
-            listOf(
-                "client_id" to clientId,
-                "scope" to "repo",
-            )
-        )
-        val res = SyncHttp.apiRequest(
-            url = "$authBaseUrl/login/device/code",
-            method = "POST",
-            jsonBody = body,
-            headers = mapOf(
-                "Accept" to "application/json",
-                "User-Agent" to "DeviceSync-CloudStream",
-            ),
-            timeoutMs = 10_000,
-        )
-        if (!res.ok || res.body == null) {
-            return Result.failure(
-                IllegalStateException(
-                    if (res.code == 403 || res.code == 429) {
-                        "GitHub quick-login is busy right now (${res.code}). Tap Create GitHub Token below for instant sign-in."
-                    } else {
-                        githubError(res, "Could not reach GitHub login.")
-                    }
-                )
-            )
-        }
-        val json = GitHubJson.parseObject(res.body)
-            ?: return Result.failure(IllegalStateException("Unexpected response from GitHub."))
-        val err = GitHubJson.str(json, "error")
-        if (err != null) {
-            val desc = GitHubJson.str(json, "error_description") ?: err
-            return Result.failure(
-                IllegalStateException(
-                    if (err == "slow_down" || err.contains("limit", ignoreCase = true)) {
-                        "GitHub quick-login is busy right now ($err). Tap Create GitHub Token below."
-                    } else {
-                        desc
-                    }
-                )
-            )
-        }
-        val deviceCode = GitHubJson.str(json, "device_code")
-        val userCode = GitHubJson.str(json, "user_code")
-        val uri = GitHubJson.str(json, "verification_uri") ?: VERIFICATION_URL
-        val uriComplete = GitHubJson.str(json, "verification_uri_complete")?.takeIf { it.isNotBlank() }
-        val expires = GitHubJson.long(json, "expires_in")?.toInt() ?: 900
-        val interval = GitHubJson.long(json, "interval")?.toInt() ?: 5
-        if (deviceCode.isNullOrBlank() || userCode.isNullOrBlank()) {
-            return Result.failure(IllegalStateException("Missing device code from GitHub."))
-        }
-        return Result.success(
-            DeviceFlowSession(
-                deviceCode = deviceCode,
-                userCode = userCode,
-                verificationUri = uri,
-                expiresInSeconds = expires,
-                intervalSeconds = interval.coerceAtLeast(5),
-                verificationUriComplete = uriComplete,
-            )
-        )
-    }
-
-    fun pollDeviceFlow(
-        context: Context,
-        session: DeviceFlowSession,
-        authBaseUrl: String = "https://github.com",
-        apiBaseUrl: String = "https://api.github.com",
-    ): AuthPollResult {
-        val clientId = CLIENT_ID
-        if (clientId.isBlank()) {
-            return AuthPollResult.Failed("Quick GitHub login is not configured in this build.")
-        }
-        val body = GitHubJson.objString(
-            listOf(
-                "client_id" to clientId,
-                "device_code" to session.deviceCode,
-                "grant_type" to "urn:ietf:params:oauth:grant-type:device_code",
-            )
-        )
-        val res = SyncHttp.apiRequest(
-            url = "$authBaseUrl/login/oauth/access_token",
-            method = "POST",
-            jsonBody = body,
-            headers = mapOf(
-                "Accept" to "application/json",
-                "User-Agent" to "DeviceSync-CloudStream",
-            ),
-            timeoutMs = 10_000,
-        )
-        val raw = res.body ?: return AuthPollResult.Failed(res.reason() ?: "Network error")
-        val json = GitHubJson.parseObject(raw)
-            ?: return AuthPollResult.Failed("Unexpected GitHub response")
-
-        val token = GitHubJson.str(json, "access_token")
-        if (!token.isNullOrBlank()) {
-            return verifyAndSaveToken(context, token, apiBaseUrl)
-        }
-
-        return when (val err = GitHubJson.str(json, "error")) {
-            "authorization_pending" -> AuthPollResult.Pending
-            "slow_down" -> AuthPollResult.SlowDown(
-                GitHubJson.long(json, "interval")?.toInt() ?: (session.intervalSeconds + 5)
-            )
-            "expired_token" -> AuthPollResult.Failed("Code expired. Tap Sign in again.")
-            "access_denied" -> AuthPollResult.Failed("Authorization was cancelled.")
-            else -> AuthPollResult.Failed(GitHubJson.str(json, "error_description") ?: err ?: "Login failed")
-        }
-    }
-
-    fun verifyAndSaveToken(
-        context: Context,
-        token: String,
-        apiBaseUrl: String = "https://api.github.com",
-    ): AuthPollResult {
-        val cleaned = token.trim()
-        if (cleaned.isBlank()) return AuthPollResult.Failed("Token cannot be empty.")
-
-        val userRes = apiGet("$apiBaseUrl/user", cleaned)
-        if (!userRes.ok || userRes.body == null) {
-            return AuthPollResult.Failed(
-                if (userRes.code == 401) "Invalid GitHub token."
-                else githubError(userRes, "Could not verify GitHub account.")
-            )
-        }
-        val userJson = GitHubJson.parseObject(userRes.body)
-        val login = GitHubJson.str(userJson, "login")
-            ?.takeIf { it.isNotBlank() }
-            ?: return AuthPollResult.Failed("Could not read GitHub username.")
-
-        val scopesHeader = userRes.oauthScopes
-        if (scopesHeader != null) {
-            val scopes = scopesHeader.split(',').map { it.trim() }
-            if ("repo" !in scopes) {
-                return AuthPollResult.Failed("Token is missing the 'repo' scope. Create a token with 'repo' checked.")
-            }
-        }
-
-        val store = prefs(context)
-        val prevUser = store.getString(KEY_USER, null)
-        val editor = store.edit()
-        if (prevUser != null && !prevUser.equals(login, ignoreCase = true)) {
-            val auto = store.getBoolean(KEY_AUTO_SYNC, true)
-            val autoPlugins = store.getBoolean(KEY_AUTO_SYNC_PLUGINS, true)
-            editor.clear()
-                .putBoolean(KEY_AUTO_SYNC, auto)
-                .putBoolean(KEY_AUTO_SYNC_PLUGINS, autoPlugins)
-        }
-        editor.putString(KEY_TOKEN, cleaned)
-            .putString(KEY_USER, login)
-            .apply()
-
-        return AuthPollResult.Authorized(login, cleaned)
-    }
-
-    // -------------------------------------------------------------- repo / io
-
-    fun ensurePrivateRepo(
-        context: Context,
-        token: String,
-        username: String,
-        apiBaseUrl: String = "https://api.github.com",
-        allowCached: Boolean = false,
-    ): Result<String> {
-        val canonical = "$username/$REPO_NAME"
-        val cached = prefs(context).getString(KEY_REPO, null)
-        if (allowCached && cached.equals(canonical, ignoreCase = true)) {
-            return Result.success(cached!!)
-        }
-        val target = if (cached.equals(canonical, ignoreCase = true)) cached!! else canonical
-
-        val check = apiGet("$apiBaseUrl/repos/$target", token)
-        if (check.ok) {
-            val json = check.body?.let { GitHubJson.parseObject(it) }
-            if (GitHubJson.bool(json, "private") == false) {
-                return Result.failure(
-                    IllegalStateException("Existing repo $target is public; refusing to upload sync data.")
-                )
-            }
-            prefs(context).edit().putString(KEY_REPO, target).apply()
-            return Result.success(target)
-        }
-        if (check.code != 404) {
-            return Result.failure(IllegalStateException(githubError(check, "Could not access $target")))
-        }
-
-        val createBody = GitHubJson.objString(
-            listOf(
-                "name" to REPO_NAME,
-                "description" to "Private sync store for CloudStream DeviceSync",
-                "private" to true,
-                "auto_init" to true,
-            )
-        )
-        val create = SyncHttp.apiRequest(
-            url = "$apiBaseUrl/user/repos",
-            method = "POST",
-            jsonBody = createBody,
-            headers = authHeaders(token),
-            timeoutMs = 15_000,
-        )
-        if (create.code == 422) {
-            // Repo already exists under this user (e.g. another device created it first); verify it is private.
-            val verify = apiGet("$apiBaseUrl/repos/$canonical", token)
-            if (verify.ok) {
-                val json = verify.body?.let { GitHubJson.parseObject(it) }
-                if (GitHubJson.bool(json, "private") == false) {
-                    return Result.failure(
-                        IllegalStateException("Existing repo $canonical is public; refusing to upload sync data.")
-                    )
-                }
-                prefs(context).edit().putString(KEY_REPO, canonical).apply()
-                return Result.success(canonical)
-            }
-        }
-        if (!create.ok) {
-            return Result.failure(
-                IllegalStateException(githubError(create, "Could not create private repo $REPO_NAME"))
-            )
-        }
-        val createdName = create.body
-            ?.let { GitHubJson.parseObject(it) }
-            ?.let { GitHubJson.str(it, "full_name") }
-            ?: canonical
-        prefs(context).edit().putString(KEY_REPO, createdName).apply()
-        return Result.success(createdName)
-    }
-
-    fun fetchProfileFile(
-        context: Context,
-        token: String,
-        repoFullName: String,
-        accountIndex: Int,
-        useEtag: Boolean,
-        apiBaseUrl: String = "https://api.github.com",
-    ): Result<RemoteSnapshot> {
-        val prefs = prefs(context)
-        val path = profileFilePath(accountIndex)
-        val headers = authHeaders(token).toMutableMap()
-        if (useEtag) {
-            prefs.getString("etag_$accountIndex", null)?.let { headers["If-None-Match"] = it }
-        }
-
-        val res = SyncHttp.apiRequest(
-            url = "$apiBaseUrl/repos/$repoFullName/contents/$path",
-            method = "GET",
-            headers = headers,
-            timeoutMs = 12_000,
-        )
-
-        if (res.code == 403 || res.code == 429) {
-            recordRateLimit(context, res)
-        }
-
-        if (res.code == 304) {
-            clearRateLimit(context)
-            val cachedWire = prefs.getString("cached_wire_$accountIndex", null)
-            val cachedSha = prefs.getString("cached_sha_$accountIndex", null)
-            val cachedPayload = cachedWire?.let { SyncWire.decode(it) }
-            if (cachedPayload == null) {
-                // Self-heal missing or corrupted local ETag cache by forcing a fresh fetch.
-                clearCache(context, accountIndex)
-                return fetchProfileFile(context, token, repoFullName, accountIndex, useEtag = false, apiBaseUrl = apiBaseUrl)
-            }
-            return Result.success(
-                RemoteSnapshot(
-                    payload = cachedPayload,
-                    sha = cachedSha,
-                    etag = prefs.getString("etag_$accountIndex", null),
-                    rawWire = cachedWire,
-                    notModified = true,
-                )
-            )
-        }
-
-        if (res.code == 404) {
-            clearRateLimit(context)
-            return Result.success(RemoteSnapshot(payload = null, sha = null, etag = null, rawWire = null))
-        }
-
-        if (!res.ok || res.body == null) {
-            return Result.failure(IllegalStateException(githubError(res, "Could not fetch cloud data (${res.code})")))
-        }
-        clearRateLimit(context)
-
-        val json = GitHubJson.parseObject(res.body)
-            ?: return Result.failure(IllegalStateException("Malformed GitHub response"))
-        val sha = GitHubJson.str(json, "sha")
-        val contentB64 = GitHubJson.str(json, "content").orEmpty()
-        val wire = runCatching { Base64Codec.decode(contentB64).toString(Charsets.UTF_8) }.getOrNull()
-        val strictPayload = wire?.let { SyncWire.decode(it) }
-
-        if (strictPayload == null) {
-            // Remote file exists (has SHA) but header or encoding was damaged; salvage valid rows.
-            prefs.edit()
-                .remove("etag_$accountIndex")
-                .remove("cached_wire_$accountIndex")
-                .apply()
-            val salvaged = wire?.let { SyncWire.decodeLenient(it, fallbackAccountIndex = accountIndex) }
-                ?: fallbackBackupPayload(prefs, accountIndex)
-            return Result.success(
-                RemoteSnapshot(
-                    payload = salvaged,
-                    sha = sha,
-                    etag = null,
-                    rawWire = wire,
-                    corrupted = true,
-                )
-            )
-        }
-
-        prefs.edit()
-            .putString("etag_$accountIndex", res.etag)
-            .putString("cached_sha_$accountIndex", sha)
-            .putString("cached_wire_$accountIndex", wire)
-            .apply()
-
-        return Result.success(
-            RemoteSnapshot(
-                payload = strictPayload,
-                sha = sha,
-                etag = res.etag,
-                rawWire = wire,
-                corrupted = strictPayload.warnings.isNotEmpty(),
-            )
-        )
-    }
-
-    fun putProfileFile(
-        context: Context,
-        token: String,
-        repoFullName: String,
-        accountIndex: Int,
-        wireText: String,
-        previousSha: String?,
-        apiBaseUrl: String = "https://api.github.com",
-    ): Result<String?> {
-        val path = profileFilePath(accountIndex)
-        val fields = mutableListOf<Pair<String, Any?>>(
-            "message" to "sync: update profile $accountIndex",
-            "content" to Base64Codec.encode(wireText.toByteArray(Charsets.UTF_8)),
-        )
-        if (!previousSha.isNullOrBlank()) {
-            fields.add("sha" to previousSha)
-        }
-        val res = SyncHttp.apiRequest(
-            url = "$apiBaseUrl/repos/$repoFullName/contents/$path",
-            method = "PUT",
-            jsonBody = GitHubJson.objString(fields),
-            headers = authHeaders(token),
-            timeoutMs = 15_000,
-        )
-        if (!res.ok) {
-            if (res.code == 403 || res.code == 429) {
-                recordRateLimit(context, res)
-            }
-            if (res.code == 404) {
-                return Result.failure(NotFoundPushException(githubError(res, "Repository not ready (404)")))
-            }
-            if (res.code == 409 || res.code == 422) {
-                return Result.failure(ConflictException(githubError(res, "Cloud file changed concurrently (${res.code})")))
-            }
-            return Result.failure(IllegalStateException(githubError(res, "GitHub upload failed (${res.code})")))
-        }
-        clearRateLimit(context)
-        val json = res.body?.let { GitHubJson.parseObject(it) }
-        val newSha = GitHubJson.str(GitHubJson.obj(json, "content"), "sha")
-        prefs(context).edit()
-            .remove("etag_$accountIndex")
-            .putString("cached_sha_$accountIndex", newSha)
-            .putString("cached_wire_$accountIndex", wireText)
-            .apply()
-        return Result.success(newSha)
-    }
-
-    // -------------------------------------------------------------- preview & sync
-
     fun fetchPreview(context: Context): Result<SyncPreview?> {
-        val prefs = prefs(context)
-        val token = prefs.getString(KEY_TOKEN, null)
+        val prefs = GitHubAuth.prefs(context)
+        val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)
             ?: return Result.failure(IllegalStateException("Not signed in to GitHub."))
-        val user = prefs.getString(KEY_USER, null)
+        val user = prefs.getString(GitHubAuth.KEY_USER, null)
             ?: return Result.failure(IllegalStateException("Missing GitHub username."))
-        val repo = ensurePrivateRepo(context, token, user).getOrElse { return Result.failure(it) }
+        val repo = GitHubRepoStore.ensurePrivateRepo(context, token, user).getOrElse { return Result.failure(it) }
         val accountIdx = DataStoreHelper.selectedKeyIndex
-        val remote = fetchProfileFile(context, token, repo, accountIdx, useEtag = false)
-            .getOrElse { return Result.failure(it) }
-        if (remote.corrupted && remote.payload == null) {
+        val remote = GitHubRepoStore.fetchDeviceStore(
+            context = context,
+            token = token,
+            repoFullName = repo,
+            accountIndex = accountIdx,
+            selfDeviceId = deviceId(context),
+            useEtag = false,
+        ).getOrElse { return Result.failure(it) }
+        if (remote.corrupted && remote.mergedPayload == null) {
             return Result.failure(IllegalStateException("Cloud backup is corrupted. Tap Auto-fix & Sync to repair."))
         }
-        val local = SyncData.manifest(deviceName(context))
-        return Result.success(remote.payload?.let { SyncPreview.from(local, it) })
+        val local = synchronized(syncLock) {
+            val ledger = SyncLedger(context)
+            SyncEngine.prepareLocal(ledger)
+            SyncData.manifest(deviceName(context), ledger)
+        }
+        return Result.success(remote.mergedPayload?.let { SyncPreview.from(local, it) })
     }
 
-    /**
-     * Clears cached ETags/digests, verifies the repo, salvages intact data across cloud/backups,
-     * merges using timestamp rules, and rewrites a clean canonical snapshot.
-     */
+    fun cleanCommitHistoryNow(context: Context): Result<String> = synchronized(syncLock) {
+        val prefs = GitHubAuth.prefs(context)
+        val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)
+            ?: return@synchronized Result.failure(IllegalStateException("Not signed in to GitHub."))
+        val user = prefs.getString(GitHubAuth.KEY_USER, null)
+            ?: return@synchronized Result.failure(IllegalStateException("Missing GitHub username."))
+        val repo = GitHubRepoStore.ensurePrivateRepo(context, token, user, allowCached = true)
+            .getOrElse { return@synchronized Result.failure(it) }
+        val accountIdx = DataStoreHelper.selectedKeyIndex
+        val store = GitHubRepoStore.fetchDeviceStore(
+            context = context,
+            token = token,
+            repoFullName = repo,
+            accountIndex = accountIdx,
+            selfDeviceId = deviceId(context),
+            useEtag = false,
+        ).getOrNull()
+        val res = if (store != null && store.mergedPayload != null &&
+            (store.deltaFiles.isNotEmpty() || store.legacyFileExists || store.basePayload == null)
+        ) {
+            GitHubRepoStore.foldProfileStore(
+                context = context,
+                token = token,
+                repoFullName = repo,
+                accountIndex = accountIdx,
+                foldedBaseWire = SyncWire.encode(store.mergedPayload),
+                expectedDeltaFiles = store.deltaFiles,
+                expectedBaseSha = store.baseSha,
+                deleteLegacyProfile = store.legacyFileExists,
+                squashCommitHistory = true,
+            )
+        } else {
+            GitHubRepoStore.squashCommitHistory(context, token, repo)
+        }.getOrElse { return@synchronized Result.failure(it) }
+        return@synchronized when (res) {
+            GitHubRepoStore.SquashResult.COMPACTED -> {
+                prefs.edit().putInt(GitHubAuth.KEY_PUSH_COUNT, 0).apply()
+                Result.success("Commit history compacted to 1 clean commit.")
+            }
+            GitHubRepoStore.SquashResult.ALREADY_SINGLE_COMMIT -> {
+                prefs.edit().putInt(GitHubAuth.KEY_PUSH_COUNT, 0).apply()
+                Result.success("Commit history is already clean (1 commit).")
+            }
+            GitHubRepoStore.SquashResult.SKIPPED_CONCURRENT_PUSH ->
+                Result.failure(IllegalStateException("Another device pushed while compacting. Please try again."))
+        }
+    }
+
+    fun resetCloudDatabase(context: Context): Result<String> = synchronized(syncLock) {
+        val prefs = GitHubAuth.prefs(context)
+        val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)
+            ?: return@synchronized Result.failure(IllegalStateException("Not signed in to GitHub."))
+        val user = prefs.getString(GitHubAuth.KEY_USER, null)
+            ?: return@synchronized Result.failure(IllegalStateException("Missing GitHub username."))
+        val repo = GitHubRepoStore.ensurePrivateRepo(context, token, user, allowCached = false)
+            .getOrElse { return@synchronized Result.failure(it) }
+        val resetAt = System.currentTimeMillis()
+        GitHubRepoStore.resetCloudDatabase(context, token, repo, deviceName(context), resetAtMs = resetAt)
+            .getOrElse { return@synchronized Result.failure(it) }
+
+        synchronized(SyncEngine.stateLock) {
+            SyncLedger(context).clearAll()
+            GitHubRepoStore.clearAllCaches(context)
+            prefs.edit()
+                .putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, resetAt)
+                .putLong(GitHubAuth.KEY_DB_EPOCH, resetAt)
+                .putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
+                .putBoolean(GitHubAuth.KEY_AUTO_SYNC, false)
+                .apply()
+        }
+        Result.success("Cloud database cleared & history reset. Auto-sync paused so this device won't re-upload automatically.")
+    }
+
+    /** Clears cached ETags/digests, salvages intact data across cloud/backups, and rewrites a clean snapshot. */
     fun repairAndSync(
         context: Context,
         activity: Activity?,
         scope: SyncScope = SyncScope.ALL,
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): SyncResult {
-        val accountIdx = DataStoreHelper.selectedKeyIndex
-        clearCache(context, accountIdx)
+        GitHubRepoStore.clearCache(context, DataStoreHelper.selectedKeyIndex)
         synchronized(syncLock) {
             AutoSync.suppressChanges { SyncData.pruneOrphanHistoryEntries() }
         }
@@ -814,6 +459,44 @@ object GitHubSync {
         )
     }
 
+    private class SyncCounters(
+        var historyAdded: Int = 0,
+        var historyUpdated: Int = 0,
+        var historyDeleted: Int = 0,
+        var bookmarksAdded: Int = 0,
+        var bookmarksUpdated: Int = 0,
+        var bookmarksDeleted: Int = 0,
+        var reposAdded: Int = 0,
+        var reposDeleted: Int = 0,
+        var pluginsInstalled: Int = 0,
+        var pluginsDeleted: Int = 0,
+        var watchedAdded: Int = 0,
+        var watchedDeleted: Int = 0,
+        var progressUpdated: Int = 0,
+        val errors: MutableList<String> = mutableListOf(),
+    ) {
+        val totalLocalChanges: Int
+            get() = historyAdded + historyUpdated + historyDeleted +
+                bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
+                pluginsInstalled + pluginsDeleted + reposAdded + reposDeleted +
+                watchedAdded + watchedDeleted + progressUpdated
+    }
+
+    private data class CloudWriteResult(
+        val newSelfSha: String?,
+        val foldedDuringUpload: Boolean = false,
+        val error: Throwable? = null,
+    )
+
+    private data class PushOutcome(
+        val pushed: Boolean = false,
+        val finalMergedLocal: SyncPayload,
+        val finalOutgoing: SyncPayload,
+        val finalOutgoingDigest: String,
+        val latestRemotePayload: SyncPayload? = null,
+        val error: String? = null,
+    )
+
     fun syncNow(
         context: Context,
         activity: Activity?,
@@ -825,141 +508,104 @@ object GitHubSync {
         onProgress: (String, Float) -> Unit = { _, _ -> },
     ): SyncResult = synchronized(syncLock) {
         val started = System.currentTimeMillis()
-        val errors = mutableListOf<String>()
+        val prefs = GitHubAuth.prefs(context)
+        val accountIdx = DataStoreHelper.selectedKeyIndex
+        val counters = SyncCounters()
 
-        fun fail(msg: String): SyncResult {
-            val idx = DataStoreHelper.selectedKeyIndex
-            prefs(context).edit()
-                .putString("last_sync_error_$idx", msg)
-                // Drop fast-path cache if a sync died mid-flight so next run re-checks cleanly.
-                .remove("last_local_digest_$idx")
-                .remove("last_quick_sig_$idx")
-                .apply()
+        if (!scope.any) return failSync(prefs, accountIdx, started, "Pick at least one thing to sync.")
+        if (isBackground && System.currentTimeMillis() < rateLimitedUntilMs(context)) {
             return SyncResult(
                 ok = false,
-                message = msg,
+                message = "Waiting for GitHub rate-limit cooldown.",
                 durationMs = System.currentTimeMillis() - started,
-                errors = errors.toList(),
             )
         }
 
-        if (!scope.any) return fail("Pick at least one thing to sync.")
-        if (isBackground && System.currentTimeMillis() < rateLimitedUntilMs(context)) {
-            return SyncResult(ok = false, message = "Waiting for GitHub rate-limit cooldown.", durationMs = System.currentTimeMillis() - started)
-        }
-
-        val prefs = prefs(context)
-        val token = prefs.getString(KEY_TOKEN, null) ?: return fail("Not signed in to GitHub.")
-        val user = prefs.getString(KEY_USER, null) ?: return fail("Missing GitHub username.")
+        val token = prefs.getString(GitHubAuth.KEY_TOKEN, null)
+            ?: return failSync(prefs, accountIdx, started, "Not signed in to GitHub.")
+        val user = prefs.getString(GitHubAuth.KEY_USER, null)
+            ?: return failSync(prefs, accountIdx, started, "Missing GitHub username.")
         val devId = deviceId(context)
         val currentDevName = deviceName(context)
         val legacyIds = legacyDeviceIds(context)
-        val accountIdx = DataStoreHelper.selectedKeyIndex
         val ledger = SyncLedger(context)
 
         try {
             onProgress(if (repairMode) "Repairing database..." else "Checking private GitHub repo...", 0.1f)
-            var usedCachedRepo = isBackground && !repairMode
-            var repo = ensurePrivateRepo(context, token, user, allowCached = usedCachedRepo)
-                .getOrElse { return fail(it.message ?: "Could not access private repo.") }
+            val usedCachedRepo = isBackground && !repairMode
+            var repo = GitHubRepoStore.ensurePrivateRepo(context, token, user, allowCached = usedCachedRepo)
+                .getOrElse { return failSync(prefs, accountIdx, started, it.message ?: "Could not access private repo.") }
 
             onProgress("Checking cloud snapshot...", 0.25f)
             val quickSig = if (isBackground && direction == SyncDirection.BOTH && !repairMode) {
                 SyncData.quickSignature()
             } else ""
 
-            var remote = fetchProfileFile(
-                context,
-                token,
-                repo,
-                accountIdx,
+            val remote = GitHubRepoStore.fetchDeviceStore(
+                context = context,
+                token = token,
+                repoFullName = repo,
+                accountIndex = accountIdx,
+                selfDeviceId = devId,
                 useEtag = isBackground && direction == SyncDirection.BOTH && !repairMode,
             ).getOrElse {
-                if (it.message?.contains("(401)") == true) {
-                    signOut(context)
-                }
-                return fail(it.message ?: "Could not reach GitHub.")
+                if (it.message?.contains("(401)") == true) GitHubAuth.signOut(context)
+                return failSync(prefs, accountIdx, started, it.message ?: "Could not reach GitHub.")
             }
 
-            if (usedCachedRepo && remote.payload == null && remote.sha == null && !remote.notModified) {
-                // Verify/create the canonical private repo only on a genuine 404 miss so cached 304 polls cost 1 request.
-                repo = ensurePrivateRepo(context, token, user, allowCached = false)
-                    .getOrElse { return fail(it.message ?: "Could not access private repo.") }
-                usedCachedRepo = false
+            if (usedCachedRepo && remote.mergedPayload == null && !remote.notModified && !remote.legacyFileExists) {
+                repo = GitHubRepoStore.ensurePrivateRepo(context, token, user, allowCached = false)
+                    .getOrElse { return failSync(prefs, accountIdx, started, it.message ?: "Could not access private repo.") }
             }
 
-            val lastQuickSig = prefs.getString("last_quick_sig_$accountIdx", null)
-            val remoteDevices = remote.payload?.knownDevices.orEmpty()
+            reconcileRemoteResetOrEpoch(context, prefs, token, repo, accountIdx, ledger, remote)?.let { resetMsg ->
+                return failSync(prefs, accountIdx, started, resetMsg)
+            }
+
+            val remoteDevices = remote.mergedPayload?.knownDevices.orEmpty()
             val hasStaleLegacyGhosts = remoteDevices.any {
                 !it.deviceId.startsWith(DeviceRecord.HW_ID_PREFIX) &&
-                    (it.deviceName.equals(currentDevName, ignoreCase = true) ||
-                        it.deviceId in legacyIds)
+                    (it.deviceName.equals(currentDevName, ignoreCase = true) || it.deviceId in legacyIds)
             }
             val devRegistered = !hasStaleLegacyGhosts && remoteDevices.any {
                 it.deviceId == devId && it.accountIndex == accountIdx && it.deviceName == currentDevName
             }
-            val dbDamaged = remote.corrupted || (remote.payload?.warnings?.isNotEmpty() == true) || repairMode
-            if (!dbDamaged &&
+            val dbDamaged = remote.corrupted || (remote.mergedPayload?.warnings?.isNotEmpty() == true) || repairMode
+            val bgDeltaFastPathEligible = !dbDamaged &&
+                !remote.legacyMigrated &&
                 isBackground &&
                 direction == SyncDirection.BOTH &&
                 remote.notModified &&
-                devRegistered &&
-                quickSig.isNotBlank() &&
-                quickSig == lastQuickSig
-            ) {
-                prefs.edit()
-                    .putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
-                    .remove("last_sync_error_$accountIdx")
-                    .apply()
-                AutoSync.recordSuccess()
-                return SyncResult(ok = true, durationMs = System.currentTimeMillis() - started)
+                devRegistered
+
+            val lastQuickSig = prefs.getString("last_quick_sig_$accountIdx", null)
+            if (bgDeltaFastPathEligible && quickSig.isNotBlank() && quickSig == lastQuickSig) {
+                return recordFastNoOp(prefs, accountIdx, started)
             }
 
-            SyncEngine.prepareLocal(ledger)
-            val localBefore = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
+            val localBefore = synchronized(SyncEngine.stateLock) {
+                SyncEngine.prepareLocal(ledger)
+                SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
+            }
             val localFingerprint = contentDigest(localBefore)
-
             val lastLocalDigest = prefs.getString("last_local_digest_$accountIdx", null)
                 ?: prefs.getString("last_digest_$accountIdx", null)
-            if (!dbDamaged &&
-                isBackground &&
-                direction == SyncDirection.BOTH &&
-                remote.notModified &&
-                devRegistered &&
-                localFingerprint == lastLocalDigest
-            ) {
-                prefs.edit()
-                    .putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
-                    .putString("last_quick_sig_$accountIdx", quickSig)
-                    .remove("last_sync_error_$accountIdx")
-                    .apply()
-                AutoSync.recordSuccess()
-                return SyncResult(ok = true, durationMs = System.currentTimeMillis() - started)
+            if (bgDeltaFastPathEligible && localFingerprint == lastLocalDigest) {
+                return recordFastNoOp(prefs, accountIdx, started, quickSig)
             }
 
-            var historyAdded = 0
-            var historyUpdated = 0
-            var historyDeleted = 0
-            var bookmarksAdded = 0
-            var bookmarksUpdated = 0
-            var bookmarksDeleted = 0
-            var reposAdded = 0
-            var reposDeleted = 0
-            var pluginsInstalled = 0
-            var pluginsDeleted = 0
-            var watchedAdded = 0
-            var watchedDeleted = 0
-            var progressUpdated = 0
-
-            val remotePayload = remote.payload
+            val remotePayload = remote.mergedPayload
             if (direction == SyncDirection.PULL_ONLY && remotePayload == null) {
-                return fail(
+                return failSync(
+                    prefs,
+                    accountIdx,
+                    started,
                     if (remote.corrupted) "Cloud backup is corrupted. Tap Auto-fix & Sync to repair."
-                    else "Nothing uploaded to GitHub yet for this profile."
+                    else "Nothing uploaded to GitHub yet for this profile.",
                 )
             }
 
-            if (direction != SyncDirection.PUSH_ONLY && remotePayload != null) {
+            val mergedLocal = if (direction != SyncDirection.PUSH_ONLY && remotePayload != null) {
                 onProgress(
                     when {
                         repairMode || remote.corrupted -> "Recovering & merging data..."
@@ -968,66 +614,33 @@ object GitHubSync {
                     },
                     0.45f,
                 )
-                val plan = MergePlanner.plan(localBefore, remotePayload.filtered(scope))
-                if (!plan.isEmpty) {
-                    // Save a pre-merge local rollback copy before mutating local prefs.
-                    prefs.edit().putString("backup_wire_$accountIdx", SyncWire.encode(localBefore)).apply()
+                applyRemotePlan(
+                    context = context,
+                    prefs = prefs,
+                    ledger = ledger,
+                    accountIdx = accountIdx,
+                    localSnapshot = localBefore,
+                    remotePayload = remotePayload,
+                    scope = scope,
+                    saveBackupOnFailure = true,
+                    hostActivity = activeHostActivity(activity),
+                    isBackground = isBackground,
+                    onProgress = onProgress,
+                    counters = counters,
+                )?.let { errMsg ->
+                    return failSync(prefs, accountIdx, started, errMsg, counters.errors.toList())
                 }
-                val outcome = try {
-                    AutoSync.suppressChanges { SyncData.apply(plan) }
-                } catch (applyError: Throwable) {
-                    // Attempt automatic rollback/merge from saved local backup if apply threw mid-write.
-                    rollbackFromBackup(prefs, accountIdx, ledger)
-                    return fail("Recovered local data after write error: ${applyError.message ?: "unknown"}")
+                synchronized(SyncEngine.stateLock) {
+                    SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
                 }
-                historyAdded = plan.historyAdded
-                historyUpdated = plan.historyUpdated
-                historyDeleted = outcome.historyDeleted
-                bookmarksAdded = plan.bookmarksAdded
-                bookmarksUpdated = plan.bookmarksUpdated
-                bookmarksDeleted = outcome.bookmarksDeleted
-                watchedAdded = plan.watchedAdded
-                watchedDeleted = outcome.watchedDeleted
-                progressUpdated = outcome.progressWritten
-                errors += outcome.errors
-
-                if (scope.plugins) {
-                    val repoResult = AutoSync.suppressChanges { SyncData.addRepositories(plan.reposToAdd) }
-                    reposAdded = repoResult.first
-                    errors += repoResult.second
-
-                    val repoDelResult = AutoSync.suppressChanges { SyncData.removeRepositories(context, plan.reposToDelete) }
-                    reposDeleted = repoDelResult.first
-                    errors += repoDelResult.second
-
-                    val pluginDelResult = AutoSync.suppressChanges { SyncData.deleteCloudPlugins(plan.pluginsToDelete) }
-                    pluginsDeleted = pluginDelResult.first
-                    errors += pluginDelResult.second
-                }
-
-                val hostActivity = (activity ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
-                    ?.takeIf { !it.isDestroyed && !it.isFinishing }
-                if (scope.plugins && plan.pluginsToInstall.isNotEmpty() && hostActivity != null) {
-                    val pluginResult = AutoSync.suppressChanges {
-                        SyncData.installCloudPlugins(
-                            activity = hostActivity,
-                            plugins = plan.pluginsToInstall,
-                            suppressLocalSkips = isBackground,
-                        ) { name, idx, total ->
-                            onProgress("Installing $name...", 0.5f + 0.3f * idx / total.coerceAtLeast(1))
-                        }
-                    }
-                    pluginsInstalled = pluginResult.first
-                    errors += pluginResult.second
-                }
-
-                // Commit after disk installs & uninstalls settle so we keep remote install times and don't forget failed downloads.
-                SyncEngine.commitMerge(ledger, plan)
             } else {
-                SyncEngine.commitLocalSnapshot(ledger)
+                synchronized(SyncEngine.stateLock) {
+                    SyncEngine.commitLocalSnapshot(ledger)
+                    SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
+                }
             }
 
-            val mergedLocal = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
+            val activeDbEpoch = prefs.getLong(GitHubAuth.KEY_DB_EPOCH, 0L)
             val localAfterDigest = contentDigest(mergedLocal)
             val localDevice = DeviceRecord(
                 deviceId = devId,
@@ -1036,138 +649,100 @@ object GitHubSync {
                 accountName = SyncData.currentAccountName(),
                 lastSeenAt = System.currentTimeMillis(),
             )
-            val outgoingPayload = buildOutgoingPayload(mergedLocal, remotePayload, scope)
+            val initialOutgoing = buildOutgoingPayload(mergedLocal, remotePayload, scope)
                 .withMergedDevice(
                     localDevice = localDevice,
                     remoteDevices = remotePayload?.knownDevices.orEmpty(),
                     excludeIds = legacyIds,
                     resetLegacy = repairMode,
                 )
+                .copy(dbEpoch = activeDbEpoch)
                 .reconciledCounts()
-            val outgoingDigest = contentDigest(outgoingPayload)
-            val remoteDigest = remotePayload?.let { contentDigest(it) }
+            val initialOutgoingDigest = contentDigest(initialOutgoing)
 
-            var pushed = false
-            val needsPush = direction != SyncDirection.PULL_ONLY &&
-                (remotePayload == null || outgoingDigest != remoteDigest || dbDamaged || hasStaleLegacyGhosts)
-            if (needsPush) {
-                onProgress(
-                    if (direction == SyncDirection.PUSH_ONLY) "Pushing snapshot to GitHub..." else "Uploading clean snapshot...",
-                    0.86f,
+            val pushOutcome = if (direction != SyncDirection.PULL_ONLY) {
+                pushWithRetries(
+                    context = context,
+                    prefs = prefs,
+                    token = token,
+                    user = user,
+                    initialRepo = repo,
+                    accountIdx = accountIdx,
+                    devId = devId,
+                    currentDevName = currentDevName,
+                    legacyIds = legacyIds,
+                    ledger = ledger,
+                    scope = scope,
+                    direction = direction,
+                    repairMode = repairMode,
+                    dbDamaged = dbDamaged,
+                    hasStaleLegacyGhosts = hasStaleLegacyGhosts,
+                    devRegistered = devRegistered,
+                    initialDbEpoch = activeDbEpoch,
+                    localDevice = localDevice,
+                    initialRemote = remote,
+                    initialMergedLocal = mergedLocal,
+                    initialOutgoing = initialOutgoing,
+                    initialOutgoingDigest = initialOutgoingDigest,
+                    counters = counters,
+                    onProgress = onProgress,
                 )
-                var pushResult = putProfileFile(
-                    context,
-                    token,
-                    repo,
-                    accountIdx,
-                    SyncWire.encode(outgoingPayload),
-                    remote.sha,
+            } else {
+                PushOutcome(
+                    pushed = false,
+                    finalMergedLocal = mergedLocal,
+                    finalOutgoing = initialOutgoing,
+                    finalOutgoingDigest = initialOutgoingDigest,
+                    latestRemotePayload = remotePayload,
                 )
-                var attempts = 0
-                while (pushResult.isFailure && attempts < 3) {
-                    val err = pushResult.exceptionOrNull()
-                    if (err !is ConflictException && err !is NotFoundPushException) break
-                    attempts++
-                    if (err is NotFoundPushException) {
-                        runCatching { Thread.sleep(1_000) }
-                        repo = ensurePrivateRepo(context, token, user, allowCached = false)
-                            .getOrElse { return fail(it.message ?: "Could not verify private repo.") }
-                    }
-                    // Two devices pushed around the same time: re-fetch and re-merge, keeping any fresh local deletes.
-                    remote = fetchProfileFile(context, token, repo, accountIdx, useEtag = false)
-                        .getOrElse { return fail(it.message ?: "Retry failed") }
-                    SyncEngine.prepareLocal(ledger)
-                    val retryLocal = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
-                    if (direction != SyncDirection.PUSH_ONLY) {
-                        remote.payload?.let { latestRemote ->
-                            val retryPlan = MergePlanner.plan(retryLocal, latestRemote.filtered(scope))
-                            AutoSync.suppressChanges { SyncData.apply(retryPlan) }
-                            if (scope.plugins) {
-                                val retryRepoAdd = AutoSync.suppressChanges { SyncData.addRepositories(retryPlan.reposToAdd) }
-                                reposAdded += retryRepoAdd.first
-                                errors += retryRepoAdd.second
-                                val retryRepoDel = AutoSync.suppressChanges { SyncData.removeRepositories(context, retryPlan.reposToDelete) }
-                                reposDeleted += retryRepoDel.first
-                                errors += retryRepoDel.second
-                                val retryPlugDel = AutoSync.suppressChanges { SyncData.deleteCloudPlugins(retryPlan.pluginsToDelete) }
-                                pluginsDeleted += retryPlugDel.first
-                                errors += retryPlugDel.second
-                            }
-                            SyncEngine.commitMerge(ledger, retryPlan)
-                        }
-                    }
-                    val retrySnapshot = SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
-                    val retryDevice = localDevice.copy(lastSeenAt = System.currentTimeMillis())
-                    val finalPayload = buildOutgoingPayload(retrySnapshot, remote.payload, scope)
-                        .withMergedDevice(
-                            localDevice = retryDevice,
-                            remoteDevices = remote.payload?.knownDevices.orEmpty(),
-                            excludeIds = legacyIds,
-                            resetLegacy = repairMode,
-                        )
-                        .reconciledCounts()
-                    pushResult = putProfileFile(
-                        context,
-                        token,
-                        repo,
-                        accountIdx,
-                        SyncWire.encode(finalPayload),
-                        remote.sha,
-                    )
-                }
-                pushResult.getOrElse { return fail(it.message ?: "Could not upload cloud snapshot.") }
-                pushed = true
-                if (legacyIds.isNotEmpty()) {
-                    identityPrefs(context).edit().remove(KEY_LEGACY_DEVICE_ID).apply()
-                }
+            }
+            if (pushOutcome.error != null) {
+                return failSync(prefs, accountIdx, started, pushOutcome.error, counters.errors.toList())
             }
 
-            val localPluginVersions = mergedLocal.plugins.associate { it.internalName to it.version }
-            val localRepoSet = mergedLocal.repos.toSet()
-            val pendingRemoteInstall = remotePayload != null && direction != SyncDirection.PUSH_ONLY && scope.plugins &&
-                (outgoingPayload.plugins.any { op -> (localPluginVersions[op.internalName] ?: -1) < op.version } ||
-                    outgoingPayload.repos.any { it !in localRepoSet })
-            val hasPendingWork = errors.isNotEmpty() || pendingRemoteInstall
+            val finalMergedLocal = pushOutcome.finalMergedLocal
+            val finalOutgoing = pushOutcome.finalOutgoing
+            val finalLocalDigest = if (finalMergedLocal === mergedLocal) localAfterDigest else contentDigest(finalMergedLocal)
+            val latestRemote = pushOutcome.latestRemotePayload ?: remotePayload
+            val localPluginVersions = finalMergedLocal.plugins.associate { it.internalName to it.version }
+            val localRepoCanons = finalMergedLocal.repos.mapTo(mutableSetOf()) { MergePlanner.canonicalRepoUrl(it) }
+            val pendingRemoteInstall = latestRemote != null && direction != SyncDirection.PUSH_ONLY && scope.plugins &&
+                (finalOutgoing.plugins.any { op -> (localPluginVersions[op.internalName] ?: -1) < op.version } ||
+                    finalOutgoing.repos.any { MergePlanner.canonicalRepoUrl(it) !in localRepoCanons })
+            val hasPendingWork = counters.errors.isNotEmpty() || pendingRemoteInstall
 
             prefs.edit().apply {
                 if (hasPendingWork) {
-                    // Something didn't finish (flaky Wi-Fi or background run with no Activity); keep re-trying next sync.
                     remove("last_local_digest_$accountIdx")
                     remove("last_quick_sig_$accountIdx")
                 } else {
-                    putString("last_local_digest_$accountIdx", localAfterDigest)
+                    putString("last_local_digest_$accountIdx", finalLocalDigest)
                     putString("last_quick_sig_$accountIdx", SyncData.quickSignature())
                 }
-                putString("last_digest_$accountIdx", outgoingDigest)
+                putString("last_digest_$accountIdx", pushOutcome.finalOutgoingDigest)
                 putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
                 remove("last_sync_error_$accountIdx")
             }.apply()
 
-            if (pushed) {
-                CloudNudge.sendAsync(user, accountIdx, devId)
-            }
+            if (pushOutcome.pushed) CloudNudge.sendAsync(user, accountIdx, devId)
 
-            val localChanges = historyAdded + historyUpdated + historyDeleted +
-                bookmarksAdded + bookmarksUpdated + bookmarksDeleted +
-                pluginsInstalled + pluginsDeleted + reposAdded + reposDeleted +
-                watchedAdded + watchedDeleted + progressUpdated
+            val localChanges = counters.totalLocalChanges
             if (localChanges > 0 && !suppressUiRefresh) {
                 AutoSync.suppressChanges {
-                    activity?.runOnUiThread { SyncData.refreshApp() }
-                        ?: runCatching { SyncData.refreshApp() }
+                    activity?.runOnUiThread { SyncData.refreshApp() } ?: SyncData.refreshApp()
                 }
             }
             AutoSync.recordSuccess()
 
             val note = when {
-                dbDamaged && pushed ->
+                dbDamaged && pushOutcome.pushed ->
                     "Repaired database and merged cleanly."
                 direction == SyncDirection.PULL_ONLY && localChanges == 0 ->
                     "This device already matches GitHub."
                 direction == SyncDirection.PULL_ONLY ->
                     "Downloaded updates from GitHub."
-                direction == SyncDirection.PUSH_ONLY && pushed ->
-                    "Uploaded snapshot to GitHub (${outgoingPayload.historyCount} history, ${outgoingPayload.watchedCount} watched, ${outgoingPayload.bookmarkCount} bookmarks, ${outgoingPayload.plugins.size} plugins)."
+                direction == SyncDirection.PUSH_ONLY && pushOutcome.pushed ->
+                    "Uploaded snapshot to GitHub (${finalOutgoing.historyCount} history, ${finalOutgoing.watchedCount} watched, ${finalOutgoing.bookmarkCount} bookmarks, ${finalOutgoing.plugins.size} plugins)."
                 direction == SyncDirection.PUSH_ONLY ->
                     "GitHub already matches this device."
                 else -> null
@@ -1178,68 +753,551 @@ object GitHubSync {
                 ok = true,
                 message = note,
                 durationMs = System.currentTimeMillis() - started,
-                historyAdded = historyAdded,
-                historyUpdated = historyUpdated,
-                historyDeleted = historyDeleted,
-                bookmarksAdded = bookmarksAdded,
-                bookmarksUpdated = bookmarksUpdated,
-                bookmarksDeleted = bookmarksDeleted,
-                pluginsInstalled = pluginsInstalled,
-                reposAdded = reposAdded,
+                historyAdded = counters.historyAdded,
+                historyUpdated = counters.historyUpdated,
+                historyDeleted = counters.historyDeleted,
+                bookmarksAdded = counters.bookmarksAdded,
+                bookmarksUpdated = counters.bookmarksUpdated,
+                bookmarksDeleted = counters.bookmarksDeleted,
+                pluginsInstalled = counters.pluginsInstalled,
+                reposAdded = counters.reposAdded,
                 peerDevice = "GitHub ($user)",
                 peerWasNew = remotePayload == null && direction != SyncDirection.PULL_ONLY,
-                errors = errors,
-                watchedAdded = watchedAdded,
-                watchedDeleted = watchedDeleted,
-                progressUpdated = progressUpdated,
-                pluginsDeleted = pluginsDeleted,
-                reposDeleted = reposDeleted,
+                errors = counters.errors,
+                watchedAdded = counters.watchedAdded,
+                watchedDeleted = counters.watchedDeleted,
+                progressUpdated = counters.progressUpdated,
+                pluginsDeleted = counters.pluginsDeleted,
+                reposDeleted = counters.reposDeleted,
+                pushed = pushOutcome.pushed,
             )
-        } catch (t: Throwable) {
-            return fail("Cloud sync failed: ${t.message ?: t.javaClass.simpleName}")
+        } catch (e: Exception) {
+            return failSync(
+                prefs,
+                accountIdx,
+                started,
+                "Cloud sync failed: ${e.message ?: e.javaClass.simpleName}",
+                counters.errors.toList(),
+            )
         }
     }
 
-    private fun clearCache(context: Context, accountIndex: Int) {
-        prefs(context).edit()
-            .remove("etag_$accountIndex")
-            .remove("cached_sha_$accountIndex")
-            .remove("cached_wire_$accountIndex")
-            .remove("last_local_digest_$accountIndex")
-            .remove("last_quick_sig_$accountIndex")
-            .remove("last_digest_$accountIndex")
+    private fun failSync(
+        prefs: SharedPreferences,
+        accountIdx: Int,
+        startedMs: Long,
+        msg: String,
+        errors: List<String> = emptyList(),
+    ): SyncResult {
+        prefs.edit()
+            .putString("last_sync_error_$accountIdx", msg)
+            .remove("last_local_digest_$accountIdx")
+            .remove("last_quick_sig_$accountIdx")
             .apply()
-    }
-
-    private fun recordRateLimit(context: Context, res: HttpResult) {
-        val delayMs = if (res.retryAfterMs > 0L) res.retryAfterMs else 60_000L
-        val until = System.currentTimeMillis() + delayMs
-        prefs(context).edit().putLong(KEY_RATE_LIMIT_UNTIL, until).apply()
-    }
-
-    private fun clearRateLimit(context: Context) {
-        val store = prefs(context)
-        if (store.getLong(KEY_RATE_LIMIT_UNTIL, 0L) != 0L) {
-            store.edit().remove(KEY_RATE_LIMIT_UNTIL).apply()
-        }
-    }
-
-    private fun fallbackBackupPayload(
-        prefs: android.content.SharedPreferences,
-        accountIndex: Int,
-    ): SyncPayload? {
-        val candidates = listOfNotNull(
-            prefs.getString("cached_wire_$accountIndex", null),
-            prefs.getString("backup_wire_$accountIndex", null),
+        return SyncResult(
+            ok = false,
+            message = msg,
+            durationMs = System.currentTimeMillis() - startedMs,
+            errors = errors,
         )
-        for (raw in candidates) {
-            SyncWire.decode(raw)?.let { return it }
+    }
+
+    private fun recordFastNoOp(
+        prefs: SharedPreferences,
+        accountIdx: Int,
+        startedMs: Long,
+        quickSig: String? = null,
+    ): SyncResult {
+        prefs.edit().apply {
+            putLong("last_sync_at_$accountIdx", System.currentTimeMillis())
+            if (quickSig != null) putString("last_quick_sig_$accountIdx", quickSig)
+            remove("last_sync_error_$accountIdx")
+        }.apply()
+        AutoSync.recordSuccess()
+        return SyncResult(ok = true, durationMs = System.currentTimeMillis() - startedMs)
+    }
+
+    private fun activeHostActivity(activity: Activity?): Activity? =
+        (activity ?: AutoSync.currentResumedActivity() ?: CommonActivity.activity ?: DeviceSyncPlugin.currentActivity)
+            ?.takeIf { !it.isDestroyed && !it.isFinishing }
+
+    private fun reconcileRemoteResetOrEpoch(
+        context: Context,
+        prefs: SharedPreferences,
+        token: String,
+        repo: String,
+        accountIdx: Int,
+        ledger: SyncLedger,
+        remote: GitHubRepoStore.DeviceStoreSnapshot,
+    ): String? {
+        val remotePayload = remote.mergedPayload
+        val localResetEpoch = prefs.getLong(GitHubAuth.KEY_LAST_RESET_EPOCH, 0L)
+        val localDbEpoch = prefs.getLong(GitHubAuth.KEY_DB_EPOCH, 0L)
+
+        if (remotePayload == null && !remote.corrupted && !remote.notModified &&
+            remote.baseSha == null && !remote.legacyFileExists
+        ) {
+            val sentinel = GitHubRepoStore.fetchResetEpoch(context, token, repo).getOrNull() ?: return null
+            if (sentinel.resetAt <= localResetEpoch) return null
+
+            val hadPriorSync = prefs.getLong("last_sync_at_$accountIdx", 0L) > 0L ||
+                prefs.getString("cached_wire_$accountIdx", null) != null ||
+                !prefs.getString("pdir_files_$accountIdx", null).isNullOrBlank() ||
+                localDbEpoch > 0L ||
+                ledger.knownHistory().isNotEmpty() ||
+                ledger.knownBookmarks().isNotEmpty() ||
+                ledger.hasPluginBaseline() ||
+                ledger.hasRepoBaseline()
+
+            synchronized(SyncEngine.stateLock) {
+                if (hadPriorSync) ledger.clearAll()
+                GitHubRepoStore.clearAllCaches(context)
+                prefs.edit().apply {
+                    putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, sentinel.resetAt)
+                    putLong(GitHubAuth.KEY_DB_EPOCH, sentinel.resetAt)
+                    putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
+                    if (hadPriorSync) putBoolean(GitHubAuth.KEY_AUTO_SYNC, false)
+                }.apply()
+            }
+            if (hadPriorSync) {
+                val who = sentinel.device ?: "another device"
+                return "Cloud database was reset on $who. Local sync cache cleared and auto-sync paused — tap Sync now to re-upload."
+            }
+        } else if (remotePayload != null && remotePayload.dbEpoch > localDbEpoch) {
+            // Another device nuked and re-seeded a new DB epoch while this device was offline.
+            // Clear stale pre-reset tombstones so they can't wipe the freshly seeded cloud store.
+            synchronized(SyncEngine.stateLock) {
+                ledger.clearAll()
+                GitHubRepoStore.clearCache(context, accountIdx)
+                prefs.edit()
+                    .putLong(GitHubAuth.KEY_DB_EPOCH, remotePayload.dbEpoch)
+                    .putLong(GitHubAuth.KEY_LAST_RESET_EPOCH, maxOf(localResetEpoch, remotePayload.dbEpoch))
+                    .putInt(GitHubAuth.KEY_PUSH_COUNT, 0)
+                    .apply()
+            }
         }
         return null
     }
 
+    private fun applyRemotePlan(
+        context: Context,
+        prefs: SharedPreferences,
+        ledger: SyncLedger,
+        accountIdx: Int,
+        localSnapshot: SyncPayload,
+        remotePayload: SyncPayload,
+        scope: SyncScope,
+        saveBackupOnFailure: Boolean,
+        hostActivity: Activity?,
+        isBackground: Boolean,
+        onProgress: (String, Float) -> Unit,
+        counters: SyncCounters,
+    ): String? {
+        val plan: MergePlan
+        val outcome: SyncData.ApplyOutcome
+        synchronized(SyncEngine.stateLock) {
+            plan = MergePlanner.plan(localSnapshot, remotePayload.filtered(scope))
+            if (saveBackupOnFailure && !plan.isEmpty) {
+                prefs.edit().putString("backup_wire_$accountIdx", SyncWire.encode(localSnapshot)).apply()
+            }
+            outcome = try {
+                AutoSync.suppressChanges { SyncData.apply(plan) }
+            } catch (applyError: Throwable) {
+                if (saveBackupOnFailure) rollbackFromBackup(prefs, accountIdx, ledger)
+                return "Recovered local data after write error: ${applyError.message ?: "unknown"}"
+            }
+        }
+        counters.historyAdded += plan.historyAdded
+        counters.historyUpdated += plan.historyUpdated
+        counters.historyDeleted += outcome.historyDeleted
+        counters.bookmarksAdded += plan.bookmarksAdded
+        counters.bookmarksUpdated += plan.bookmarksUpdated
+        counters.bookmarksDeleted += outcome.bookmarksDeleted
+        counters.watchedAdded += plan.watchedAdded
+        counters.watchedDeleted += outcome.watchedDeleted
+        counters.progressUpdated += outcome.progressWritten
+        counters.errors += outcome.errors
+
+        val ext = AutoSync.suppressChanges {
+            PluginRepoStore.applyRepoAndPluginChanges(context, plan, scope.plugins)
+        }
+        counters.reposAdded += ext.reposAdded
+        counters.reposDeleted += ext.reposDeleted
+        counters.pluginsDeleted += ext.pluginsDeleted
+        counters.errors += ext.errors
+
+        if (scope.plugins && plan.pluginsToInstall.isNotEmpty() && hostActivity != null) {
+            val pluginResult = AutoSync.suppressChanges {
+                PluginRepoStore.installCloudPlugins(
+                    activity = hostActivity,
+                    plugins = plan.pluginsToInstall,
+                    suppressLocalSkips = isBackground,
+                ) { name, idx, total ->
+                    onProgress("Installing $name...", 0.5f + 0.3f * idx / total.coerceAtLeast(1))
+                }
+            }
+            counters.pluginsInstalled += pluginResult.first
+            counters.errors += pluginResult.second
+        }
+
+        synchronized(SyncEngine.stateLock) {
+            SyncEngine.commitMerge(ledger, plan, ext.resolvedUrls)
+        }
+        return null
+    }
+
+    private fun pushWithRetries(
+        context: Context,
+        prefs: SharedPreferences,
+        token: String,
+        user: String,
+        initialRepo: String,
+        accountIdx: Int,
+        devId: String,
+        currentDevName: String,
+        legacyIds: Set<String>,
+        ledger: SyncLedger,
+        scope: SyncScope,
+        direction: SyncDirection,
+        repairMode: Boolean,
+        dbDamaged: Boolean,
+        hasStaleLegacyGhosts: Boolean,
+        devRegistered: Boolean,
+        initialDbEpoch: Long,
+        localDevice: DeviceRecord,
+        initialRemote: GitHubRepoStore.DeviceStoreSnapshot,
+        initialMergedLocal: SyncPayload,
+        initialOutgoing: SyncPayload,
+        initialOutgoingDigest: String,
+        counters: SyncCounters,
+        onProgress: (String, Float) -> Unit,
+    ): PushOutcome {
+        var repo = initialRepo
+        var remote = initialRemote
+        var mergedLocal = initialMergedLocal
+        var fullOutgoingPayload = initialOutgoing
+        var outgoingDigest = initialOutgoingDigest
+        var activeDbEpoch = initialDbEpoch
+        var activeDevice = localDevice
+        val selfFile = GitHubRepoStore.deviceDeltaFileName(devId)
+        var attempts = 0
+
+        while (true) {
+            val useBaseSeed = remote.basePayload == null || repairMode || remote.corrupted || hasStaleLegacyGhosts
+            val deltaPayload = if (!useBaseSeed) {
+                MergePlanner.computeDeviceDelta(
+                    mergedLocal = fullOutgoingPayload,
+                    baseSnapshot = remote.basePayload,
+                    peerDeltas = remote.peerDeltas,
+                    localDevice = activeDevice,
+                    scope = scope,
+                    existingSelfDelta = remote.selfDelta,
+                    activeDbEpoch = activeDbEpoch,
+                )
+            } else null
+
+            val selfDigest = remote.selfDelta?.let(::contentDigest)
+            val deltaDigest = deltaPayload?.let(::contentDigest)
+            val deltaEmpty = deltaPayload != null && hasNoDeltaData(deltaPayload)
+            val shouldWriteDelta = deltaPayload != null && (
+                dbDamaged ||
+                    hasStaleLegacyGhosts ||
+                    (remote.selfSha == null && (!devRegistered || !deltaEmpty)) ||
+                    (remote.selfSha != null && deltaDigest != selfDigest)
+                )
+            val shouldSeedBase = useBaseSeed && (
+                remote.mergedPayload == null ||
+                    remote.basePayload == null ||
+                    remote.legacyMigrated ||
+                    dbDamaged ||
+                    hasStaleLegacyGhosts ||
+                    outgoingDigest != remote.mergedPayload?.let(::contentDigest)
+                )
+
+            if (!shouldSeedBase && !shouldWriteDelta) {
+                return PushOutcome(
+                    pushed = false,
+                    finalMergedLocal = mergedLocal,
+                    finalOutgoing = fullOutgoingPayload,
+                    finalOutgoingDigest = outgoingDigest,
+                    latestRemotePayload = remote.mergedPayload,
+                )
+            }
+
+            onProgress(
+                when {
+                    shouldSeedBase -> "Updating cloud base snapshot..."
+                    direction == SyncDirection.PUSH_ONLY -> "Pushing device changes to GitHub..."
+                    else -> "Uploading changes..."
+                },
+                0.86f,
+            )
+
+            val write = writeCloudPayload(
+                context = context,
+                token = token,
+                repo = repo,
+                accountIdx = accountIdx,
+                selfFile = selfFile,
+                localDeviceName = activeDevice.deviceName,
+                repairMode = repairMode,
+                remote = remote,
+                fullOutgoingPayload = fullOutgoingPayload,
+                shouldSeedBase = shouldSeedBase,
+                deltaPayload = deltaPayload,
+            )
+            if (write.error == null) {
+                if (legacyIds.isNotEmpty()) {
+                    GitHubAuth.identityPrefs(context).edit().remove(GitHubAuth.KEY_LEGACY_DEVICE_ID).apply()
+                }
+                maybeCompactAfterPush(
+                    context = context,
+                    prefs = prefs,
+                    token = token,
+                    repo = repo,
+                    accountIdx = accountIdx,
+                    selfFile = selfFile,
+                    repairMode = repairMode,
+                    shouldSeedBase = shouldSeedBase,
+                    foldedDuringUpload = write.foldedDuringUpload,
+                    remote = remote,
+                    deltaPayload = deltaPayload,
+                    newSelfSha = write.newSelfSha,
+                    fullOutgoingPayload = fullOutgoingPayload,
+                )
+                return PushOutcome(
+                    pushed = true,
+                    finalMergedLocal = mergedLocal,
+                    finalOutgoing = fullOutgoingPayload,
+                    finalOutgoingDigest = outgoingDigest,
+                    latestRemotePayload = remote.mergedPayload,
+                )
+            }
+
+            val writeErr = write.error
+            if ((writeErr !is GitHubRepoStore.ConflictException && writeErr !is GitHubRepoStore.NotFoundPushException) ||
+                attempts >= 3
+            ) {
+                return PushOutcome(
+                    pushed = false,
+                    finalMergedLocal = mergedLocal,
+                    finalOutgoing = fullOutgoingPayload,
+                    finalOutgoingDigest = outgoingDigest,
+                    latestRemotePayload = remote.mergedPayload,
+                    error = writeErr.message ?: "Could not upload cloud snapshot.",
+                )
+            }
+            attempts++
+            if (writeErr is GitHubRepoStore.NotFoundPushException) {
+                try {
+                    Thread.sleep(1_000)
+                } catch (_: InterruptedException) {
+                }
+                repo = GitHubRepoStore.ensurePrivateRepo(context, token, user, allowCached = false)
+                    .getOrElse {
+                        return PushOutcome(
+                            pushed = false,
+                            finalMergedLocal = mergedLocal,
+                            finalOutgoing = fullOutgoingPayload,
+                            finalOutgoingDigest = outgoingDigest,
+                            latestRemotePayload = remote.mergedPayload,
+                            error = it.message ?: "Could not verify private repo.",
+                        )
+                    }
+            }
+            remote = GitHubRepoStore.fetchDeviceStore(
+                context = context,
+                token = token,
+                repoFullName = repo,
+                accountIndex = accountIdx,
+                selfDeviceId = devId,
+                useEtag = false,
+            ).getOrElse {
+                return PushOutcome(
+                    pushed = false,
+                    finalMergedLocal = mergedLocal,
+                    finalOutgoing = fullOutgoingPayload,
+                    finalOutgoingDigest = outgoingDigest,
+                    latestRemotePayload = remote.mergedPayload,
+                    error = it.message ?: "Retry failed",
+                )
+            }
+
+            val latestRemotePayload = remote.mergedPayload
+            if (latestRemotePayload != null && latestRemotePayload.dbEpoch > activeDbEpoch) {
+                synchronized(SyncEngine.stateLock) {
+                    ledger.clearAll()
+                    GitHubRepoStore.clearCache(context, accountIdx)
+                    activeDbEpoch = latestRemotePayload.dbEpoch
+                    prefs.edit().putLong(GitHubAuth.KEY_DB_EPOCH, activeDbEpoch).apply()
+                }
+            }
+
+            val retryLocal = synchronized(SyncEngine.stateLock) {
+                SyncEngine.prepareLocal(ledger)
+                SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
+            }
+            mergedLocal = if (direction != SyncDirection.PUSH_ONLY && latestRemotePayload != null) {
+                applyRemotePlan(
+                    context = context,
+                    prefs = prefs,
+                    ledger = ledger,
+                    accountIdx = accountIdx,
+                    localSnapshot = retryLocal,
+                    remotePayload = latestRemotePayload,
+                    scope = scope,
+                    saveBackupOnFailure = false,
+                    hostActivity = null,
+                    isBackground = false,
+                    onProgress = onProgress,
+                    counters = counters,
+                )?.let { applyErr ->
+                    return PushOutcome(
+                        pushed = false,
+                        finalMergedLocal = mergedLocal,
+                        finalOutgoing = fullOutgoingPayload,
+                        finalOutgoingDigest = outgoingDigest,
+                        latestRemotePayload = latestRemotePayload,
+                        error = applyErr,
+                    )
+                }
+                synchronized(SyncEngine.stateLock) {
+                    SyncData.snapshot(SyncScope.ALL, currentDevName, ledger)
+                }
+            } else {
+                retryLocal
+            }
+
+            activeDevice = activeDevice.copy(lastSeenAt = System.currentTimeMillis())
+            fullOutgoingPayload = buildOutgoingPayload(mergedLocal, latestRemotePayload, scope)
+                .withMergedDevice(
+                    localDevice = activeDevice,
+                    remoteDevices = latestRemotePayload?.knownDevices.orEmpty(),
+                    excludeIds = legacyIds,
+                    resetLegacy = repairMode,
+                )
+                .copy(dbEpoch = activeDbEpoch)
+                .reconciledCounts()
+            outgoingDigest = contentDigest(fullOutgoingPayload)
+        }
+    }
+
+    private fun writeCloudPayload(
+        context: Context,
+        token: String,
+        repo: String,
+        accountIdx: Int,
+        selfFile: String,
+        localDeviceName: String,
+        repairMode: Boolean,
+        remote: GitHubRepoStore.DeviceStoreSnapshot,
+        fullOutgoingPayload: SyncPayload,
+        shouldSeedBase: Boolean,
+        deltaPayload: SyncPayload?,
+    ): CloudWriteResult {
+        if (shouldSeedBase) {
+            val baseWire = SyncWire.encode(fullOutgoingPayload)
+            if (remote.legacyFileExists || remote.deltaFiles.isNotEmpty() || (repairMode && remote.baseSha != null)) {
+                val foldRes = GitHubRepoStore.foldProfileStore(
+                    context = context,
+                    token = token,
+                    repoFullName = repo,
+                    accountIndex = accountIdx,
+                    foldedBaseWire = baseWire,
+                    expectedDeltaFiles = remote.deltaFiles,
+                    expectedBaseSha = remote.baseSha,
+                    deleteLegacyProfile = remote.legacyFileExists,
+                    squashCommitHistory = repairMode,
+                )
+                return when (foldRes.getOrNull()) {
+                    GitHubRepoStore.SquashResult.SKIPPED_CONCURRENT_PUSH ->
+                        CloudWriteResult(
+                            newSelfSha = remote.selfSha,
+                            error = GitHubRepoStore.ConflictException("Cloud store changed concurrently while folding"),
+                        )
+                    null -> CloudWriteResult(newSelfSha = remote.selfSha, error = foldRes.exceptionOrNull())
+                    else -> CloudWriteResult(newSelfSha = remote.selfSha, foldedDuringUpload = true)
+                }
+            }
+            val err = GitHubRepoStore.putDeviceStoreFile(
+                context = context,
+                token = token,
+                repoFullName = repo,
+                accountIndex = accountIdx,
+                fileName = GitHubRepoStore.BASE_FILE_NAME,
+                wireText = baseWire,
+                previousSha = remote.baseSha,
+                commitMessage = "sync: update profile $accountIdx base",
+            ).exceptionOrNull()
+            return CloudWriteResult(newSelfSha = remote.selfSha, error = err)
+        }
+
+        val putRes = GitHubRepoStore.putDeviceStoreFile(
+            context = context,
+            token = token,
+            repoFullName = repo,
+            accountIndex = accountIdx,
+            fileName = selfFile,
+            wireText = SyncWire.encode(deltaPayload!!),
+            previousSha = remote.selfSha,
+            commitMessage = "sync: $localDeviceName profile $accountIdx",
+        )
+        return CloudWriteResult(newSelfSha = putRes.getOrNull(), error = putRes.exceptionOrNull())
+    }
+
+    private fun maybeCompactAfterPush(
+        context: Context,
+        prefs: SharedPreferences,
+        token: String,
+        repo: String,
+        accountIdx: Int,
+        selfFile: String,
+        repairMode: Boolean,
+        shouldSeedBase: Boolean,
+        foldedDuringUpload: Boolean,
+        remote: GitHubRepoStore.DeviceStoreSnapshot,
+        deltaPayload: SyncPayload?,
+        newSelfSha: String?,
+        fullOutgoingPayload: SyncPayload,
+    ) {
+        val squashEvery = prefs.getInt(GitHubAuth.KEY_SQUASH_EVERY, GitHubAuth.DEFAULT_SQUASH_EVERY)
+        val newPushCount = if (repairMode) 0 else prefs.getInt(GitHubAuth.KEY_PUSH_COUNT, 0) + 1
+        val shouldSquashCommits = !repairMode && squashEvery > 0 && newPushCount >= squashEvery
+
+        var resetCount = false
+        if (!foldedDuringUpload && !shouldSeedBase && deltaPayload != null) {
+            val liveDeltas = remote.deltaFiles.toMutableMap()
+            if (!newSelfSha.isNullOrBlank()) liveDeltas[selfFile] = newSelfSha
+            val totalDeltaRows = dataRowCount(deltaPayload) + remote.peerDeltas.sumOf(::dataRowCount)
+            if (shouldSquashCommits || liveDeltas.size >= 4 || totalDeltaRows >= 40) {
+                val foldRes = GitHubRepoStore.foldProfileStore(
+                    context = context,
+                    token = token,
+                    repoFullName = repo,
+                    accountIndex = accountIdx,
+                    foldedBaseWire = SyncWire.encode(fullOutgoingPayload),
+                    expectedDeltaFiles = liveDeltas,
+                    expectedBaseSha = remote.baseSha,
+                    deleteLegacyProfile = remote.legacyFileExists,
+                    squashCommitHistory = shouldSquashCommits,
+                ).getOrNull()
+                resetCount = shouldSquashCommits && foldRes == GitHubRepoStore.SquashResult.COMPACTED
+            }
+        } else if (shouldSquashCommits) {
+            val squashRes = GitHubRepoStore.squashCommitHistory(
+                context = context,
+                token = token,
+                repoFullName = repo,
+                expectedHeadCommitSha = prefs.getString(GitHubAuth.KEY_LAST_COMMIT_SHA, null),
+            ).getOrNull()
+            resetCount = squashRes == GitHubRepoStore.SquashResult.COMPACTED ||
+                squashRes == GitHubRepoStore.SquashResult.ALREADY_SINGLE_COMMIT
+        }
+        prefs.edit().putInt(GitHubAuth.KEY_PUSH_COUNT, if (resetCount) 0 else newPushCount).apply()
+    }
+
     private fun rollbackFromBackup(
-        prefs: android.content.SharedPreferences,
+        prefs: SharedPreferences,
         accountIndex: Int,
         ledger: SyncLedger,
     ) {
@@ -1254,9 +1312,8 @@ object GitHubSync {
     }
 
     /**
-     * Preserves unchecked sections from [remotePayload] when syncing only a partial [scope]
-     * (such as background AutoSync with `plugins = false`), so a device never wipes remote
-     * plugins or collections it chose not to sync.
+     * Preserves un-tombstoned remote plugins/repos if a download failed (or ran without an Activity),
+     * and preserves unchecked scopes when running partial background AutoSync (`plugins = false`).
      */
     internal fun buildOutgoingPayload(
         mergedLocal: SyncPayload,
@@ -1265,14 +1322,14 @@ object GitHubSync {
     ): SyncPayload {
         if (remotePayload == null) return mergedLocal
 
-        // Oops-proof safety net: if a plugin download or repo add choked on bad Wi-Fi (or background sync
-        // had no Activity), don't accidentally wipe it from GitHub when we push back — keep anything un-tombstoned.
         val activePluginTombs = (mergedLocal.pluginTombstones + remotePayload.pluginTombstones)
             .groupBy { it.key }
             .mapValues { (_, list) -> list.maxOf { it.time } }
-        val activeRepoTombs = (mergedLocal.repoTombstones + remotePayload.repoTombstones)
-            .groupBy { it.key }
-            .mapValues { (_, list) -> list.maxOf { it.time } }
+        val activeRepoTombs = LinkedHashMap<String, Long>()
+        (mergedLocal.repoTombstones + remotePayload.repoTombstones).forEach { t ->
+            val canon = MergePlanner.canonicalRepoUrl(t.key)
+            if (canon.isNotBlank()) activeRepoTombs[canon] = maxOf(activeRepoTombs[canon] ?: 0L, t.time)
+        }
 
         val mergedPlugins = if (scope.plugins) {
             val byName = mergedLocal.plugins.associateByTo(linkedMapOf()) { it.internalName }
@@ -1292,17 +1349,30 @@ object GitHubSync {
         val mergedRepos: List<String>
         val mergedRepoTimes: Map<String, Long>
         if (scope.plugins) {
-            val repoSet = mergedLocal.repos.toCollection(linkedSetOf())
+            val repoByCanon = linkedMapOf<String, String>()
+            mergedLocal.repos.forEach { r ->
+                val canon = MergePlanner.canonicalRepoUrl(r)
+                if (canon.isNotBlank()) repoByCanon.putIfAbsent(canon, r)
+            }
             val repoTimes = mergedLocal.repoUpdatedAt.toMutableMap()
-            remotePayload.repos.forEach { rr ->
-                val remoteTime = remotePayload.repoUpdatedAt[rr] ?: 0L
-                val tombTime = activeRepoTombs[rr]
-                if (tombTime != null && tombTime >= remoteTime) return@forEach
-                if (repoSet.add(rr) && remoteTime > 0L) {
-                    repoTimes[rr] = maxOf(repoTimes[rr] ?: 0L, remoteTime)
+            val remoteTimeByCanon = buildMap {
+                remotePayload.repoUpdatedAt.forEach { (k, t) ->
+                    val canon = MergePlanner.canonicalRepoUrl(k)
+                    if (canon.isNotBlank()) put(canon, maxOf(get(canon) ?: 0L, t))
                 }
             }
-            mergedRepos = repoSet.toList()
+            remotePayload.repos.forEach { rr ->
+                val canon = MergePlanner.canonicalRepoUrl(rr)
+                if (canon.isBlank()) return@forEach
+                val remoteTime = remoteTimeByCanon[canon] ?: 0L
+                val tombTime = activeRepoTombs[canon]
+                if (tombTime != null && tombTime >= remoteTime) return@forEach
+                if (canon !in repoByCanon) {
+                    repoByCanon[canon] = rr
+                    if (remoteTime > 0L) repoTimes[rr] = maxOf(repoTimes[rr] ?: 0L, remoteTime)
+                }
+            }
+            mergedRepos = repoByCanon.values.toList()
             mergedRepoTimes = repoTimes
         } else {
             mergedRepos = remotePayload.repos
@@ -1345,7 +1415,20 @@ object GitHubSync {
         )
     }
 
-    /** Normalized content hash so device name or heartbeat timestamp changes don't trigger redundant pushes. */
+    private fun hasNoDeltaData(p: SyncPayload): Boolean =
+        p.history.isEmpty() && p.bookmarks.isEmpty() && p.plugins.isEmpty() && p.repos.isEmpty() &&
+            p.watchedEpisodes.isEmpty() && p.episodeProgress.isEmpty() &&
+            p.historyTombstones.isEmpty() && p.bookmarkTombstones.isEmpty() &&
+            p.watchedTombstones.isEmpty() && p.pluginTombstones.isEmpty() &&
+            p.repoTombstones.isEmpty()
+
+    private fun dataRowCount(p: SyncPayload): Int =
+        p.history.size + p.bookmarks.size + p.plugins.size + p.repos.size +
+            p.watchedEpisodes.size + p.episodeProgress.size +
+            p.historyTombstones.size + p.bookmarkTombstones.size +
+            p.watchedTombstones.size + p.pluginTombstones.size + p.repoTombstones.size
+
+    /** Normalized content hash so device name or heartbeat timestamps don't trigger redundant pushes. */
     fun contentDigest(payload: SyncPayload): String {
         val canonical = SyncWire.encode(
             payload.copy(
@@ -1360,36 +1443,4 @@ object GitHubSync {
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
-
-    fun profileFilePath(accountIndex: Int): String = "profile_${accountIndex.coerceAtLeast(0)}.ds1"
-
-    private fun apiGet(url: String, token: String): HttpResult =
-        SyncHttp.apiRequest(url = url, method = "GET", headers = authHeaders(token), timeoutMs = 10_000)
-
-    private fun authHeaders(token: String): Map<String, String> = mapOf(
-        "Authorization" to "Bearer $token",
-        "Accept" to "application/vnd.github+json",
-        "X-GitHub-Api-Version" to "2022-11-28",
-        "User-Agent" to "DeviceSync-CloudStream",
-    )
-
-    private fun githubError(res: HttpResult, fallback: String): String {
-        res.error?.takeIf { it.isNotBlank() }?.let { return it }
-        val apiMsg = res.body
-            ?.let { GitHubJson.parseObject(it) }
-            ?.let { GitHubJson.str(it, "message") }
-            ?.takeIf { it.isNotBlank() }
-        return when (res.code) {
-            401 -> "GitHub sign-in expired or revoked (401). Please sign in again."
-            403, 429 -> apiMsg?.let { "$it (${res.code})" }
-                ?: "GitHub rate limit or permission check (${res.code}). Try again in a minute."
-            else -> apiMsg ?: fallback
-        }
-    }
-
-    private fun prefs(context: Context) =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-
-    private fun identityPrefs(context: Context) =
-        context.getSharedPreferences(PREFS_IDENTITY, Context.MODE_PRIVATE)
 }

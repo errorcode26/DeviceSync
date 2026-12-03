@@ -1,5 +1,6 @@
 package com.devicesync
 
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -50,25 +51,56 @@ object LanDiscovery {
     /** Lists every hosting device on this network. */
     fun discover(timeoutMs: Int = 3_000): List<HostInfo> {
         val found = LinkedHashMap<String, HostInfo>()
+        queryLan(
+            queryCode = WILDCARD,
+            timeoutMs = timeoutMs,
+            socketTimeoutMs = 300,
+            rebroadcastIntervalMs = 700L,
+        ) { host ->
+            found[host.address] = host
+            false
+        }
+        return found.values.sortedBy { it.name.lowercase() }
+    }
 
+    fun probe(code: String, timeoutMs: Int = 3_000): HostInfo? {
+        var matched: HostInfo? = null
+        queryLan(
+            queryCode = code,
+            timeoutMs = timeoutMs,
+            socketTimeoutMs = 500,
+            rebroadcastIntervalMs = Long.MAX_VALUE,
+        ) { host ->
+            matched = host
+            true
+        }
+        return matched
+    }
+
+    private fun queryLan(
+        queryCode: String,
+        timeoutMs: Int,
+        socketTimeoutMs: Int,
+        rebroadcastIntervalMs: Long,
+        onHost: (HostInfo) -> Boolean,
+    ) {
         try {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
-                socket.soTimeout = 300
+                socket.soTimeout = socketTimeoutMs
 
-                val payload = "$PROBE_PREFIX$WILDCARD".toByteArray(Charsets.UTF_8)
+                val payload = "$PROBE_PREFIX$queryCode".toByteArray(Charsets.UTF_8)
                 val deadline = System.currentTimeMillis() + timeoutMs
                 var lastSend = 0L
 
                 while (System.currentTimeMillis() < deadline) {
-                    if (System.currentTimeMillis() - lastSend > 700) {
+                    val now = System.currentTimeMillis()
+                    if (lastSend == 0L || (rebroadcastIntervalMs < Long.MAX_VALUE && now - lastSend > rebroadcastIntervalMs)) {
                         broadcastAddresses().forEach { address ->
                             try {
-                                socket.send(
-                                    DatagramPacket(payload, payload.size, address, DISCOVERY_PORT)
-                                )
-                            } catch (_: Throwable) {
-                                // Try the next broadcast address.
+                                socket.send(DatagramPacket(payload, payload.size, address, DISCOVERY_PORT))
+                            } catch (_: IOException) {
+                                // Try next subnet broadcast address.
                             }
                         }
                         lastSend = System.currentTimeMillis()
@@ -78,49 +110,15 @@ object LanDiscovery {
                         val buffer = ByteArray(512)
                         val packet = DatagramPacket(buffer, buffer.size)
                         socket.receive(packet)
-                        parseReply(packet)?.let { found[it.address] = it }
+                        val host = parseReply(packet) ?: continue
+                        if (onHost(host)) return
                     } catch (_: SocketTimeoutException) {
-                        // Keep waiting until the deadline.
+                        // Continue waiting until deadline.
                     }
                 }
             }
-        } catch (_: Throwable) {
-            // No network, or broadcasts blocked.
-        }
-
-        return found.values.sortedBy { it.name.lowercase() }
-    }
-
-    fun probe(code: String, timeoutMs: Int = 3_000): HostInfo? {
-        return try {
-            DatagramSocket().use { socket ->
-                socket.broadcast = true
-                socket.soTimeout = 500
-
-                val payload = "$PROBE_PREFIX$code".toByteArray(Charsets.UTF_8)
-                broadcastAddresses().forEach { address ->
-                    try {
-                        socket.send(DatagramPacket(payload, payload.size, address, DISCOVERY_PORT))
-                    } catch (_: Throwable) {
-                        // Try the next broadcast address.
-                    }
-                }
-
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (System.currentTimeMillis() < deadline) {
-                    try {
-                        val buffer = ByteArray(512)
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        socket.receive(packet)
-                        parseReply(packet)?.let { return it }
-                    } catch (_: SocketTimeoutException) {
-                        // Keep waiting until the deadline.
-                    }
-                }
-                null
-            }
-        } catch (_: Throwable) {
-            null
+        } catch (_: IOException) {
+            // Network unavailable or UDP broadcast blocked.
         }
     }
 
@@ -146,17 +144,30 @@ object LanDiscovery {
         )
     }
 
+    internal fun formatBeaconReply(info: Beacon, includeMetadata: Boolean): String = buildString {
+        append(REPLY_PREFIX).append(info.port)
+        append('|').append(SyncWire.escape(info.name))
+        if (includeMetadata) {
+            append('|').append(SyncWire.escape(info.account))
+            append('|').append(info.accountIndex)
+            append('|').append(info.history)
+            append('|').append(info.bookmarks)
+            append('|').append(info.newestHistory)
+            append('|').append(info.newestBookmark)
+        }
+    }
+
     internal fun broadcastAddresses(): List<InetAddress> {
         val addresses = mutableListOf<InetAddress>()
 
         try {
             addresses.add(InetAddress.getByName("255.255.255.255"))
-        } catch (_: Throwable) {
+        } catch (_: IOException) {
             // Global broadcast unavailable.
         }
 
         try {
-            NetworkInterface.getNetworkInterfaces().toList()
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
                 .filter { it.isUp && !it.isLoopback }
                 .flatMap { it.inetAddresses.toList() }
                 .filterIsInstance<java.net.Inet4Address>()
@@ -164,13 +175,9 @@ object LanDiscovery {
                 .forEach { local ->
                     val octets = local.address
                     val broadcast = byteArrayOf(octets[0], octets[1], octets[2], -1)
-                    try {
-                        addresses.add(InetAddress.getByAddress(broadcast))
-                    } catch (_: Throwable) {
-                        // Skip this interface.
-                    }
+                    addresses.add(InetAddress.getByAddress(broadcast))
                 }
-        } catch (_: Throwable) {
+        } catch (_: IOException) {
             // No interfaces available.
         }
 
@@ -193,7 +200,7 @@ class DiscoveryResponder(
 
         val bound = try {
             DatagramSocket(LanDiscovery.DISCOVERY_PORT)
-        } catch (_: Throwable) {
+        } catch (_: IOException) {
             return
         }
 
@@ -208,11 +215,7 @@ class DiscoveryResponder(
 
     fun stop() {
         running.set(false)
-        try {
-            socket?.close()
-        } catch (_: Throwable) {
-            // Already closed.
-        }
+        runCatching { socket?.close() }
         socket = null
         thread = null
     }
@@ -224,28 +227,22 @@ class DiscoveryResponder(
                 val packet = DatagramPacket(buffer, buffer.size)
                 socket.receive(packet)
 
+                if (!SyncProtocol.isLocalClientAddress(packet.address)) continue
                 val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                val isCodeProbe = text == "DEVICESYNC?$code"
+                val isCodeProbe = SyncProtocol.constantTimeEquals(text, "DEVICESYNC?$code")
                 val isListProbe = text == "DEVICESYNC?*"
                 if (!isCodeProbe && !isListProbe) continue
 
                 val info = beacon()
-                val reply = buildString {
-                    append("DEVICESYNC!").append(info.port)
-                    append('|').append(SyncWire.escape(info.name))
-                    append('|').append(SyncWire.escape(info.account))
-                    append('|').append(info.accountIndex)
-                    append('|').append(info.history)
-                    append('|').append(info.bookmarks)
-                    append('|').append(info.newestHistory)
-                    append('|').append(info.newestBookmark)
-                }
+                // Only disclose device name and port on unauthenticated wildcard scans;
+                // profile identity and item counts require knowing the pairing code.
+                val reply = LanDiscovery.formatBeaconReply(info, includeMetadata = isCodeProbe)
 
                 val bytes = reply.toByteArray(Charsets.UTF_8)
                 socket.send(DatagramPacket(bytes, bytes.size, packet.address, packet.port))
             } catch (_: SocketTimeoutException) {
                 // Loop again.
-            } catch (_: Throwable) {
+            } catch (_: IOException) {
                 break
             }
         }

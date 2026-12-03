@@ -33,6 +33,7 @@ class ClassicSyncScreen(private val activity: Activity) {
 
     private val handler = Handler(Looper.getMainLooper())
     private var dialog: AlertDialog? = null
+    private var swappingDialog = false
     private var poller: Runnable? = null
     private var generation = 0
 
@@ -123,14 +124,14 @@ class ClassicSyncScreen(private val activity: Activity) {
     private fun showJoin() {
         val layout = container()
         layout.addView(title("Join"))
-        layout.addView(body("Enter the 4-digit code shown on the other device."))
+        layout.addView(body("Enter the ${SyncSession.PAIR_CODE_LENGTH}-digit code shown on the other device."))
 
         val input = EditText(activity).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
-            filters = arrayOf(InputFilter.LengthFilter(4))
-            hint = "0000"
+            filters = arrayOf(InputFilter.LengthFilter(SyncSession.PAIR_CODE_LENGTH))
+            hint = "000000"
             gravity = Gravity.CENTER
-            textSize = 28f
+            textSize = 26f
             setPadding(0, 24, 0, 24)
         }
         layout.addView(input)
@@ -148,8 +149,8 @@ class ClassicSyncScreen(private val activity: Activity) {
 
         layout.addView(button("Find & connect") {
             val code = input.text.toString().trim()
-            if (!code.matches(Regex("\\d{4}"))) {
-                status.text = "Enter exactly 4 digits."
+            if (!code.matches(Regex("\\d{${SyncSession.PAIR_CODE_LENGTH}}"))) {
+                status.text = "Enter exactly ${SyncSession.PAIR_CODE_LENGTH} digits."
                 return@button
             }
 
@@ -278,7 +279,7 @@ class ClassicSyncScreen(private val activity: Activity) {
             layout.addView(
                 body(
                     "Privacy & Setup Guide:\n" +
-                        "- Stored only in one private repo (${GitHubSync.REPO_NAME}) inside your own GitHub account.\n" +
+                        "- Stored only in one private repo (${GitHubAuth.REPO_NAME}) inside your own GitHub account.\n" +
                         "- Quick Login shows a code + QR for phone/TV. If busy, use Create GitHub Token below."
                 )
             )
@@ -301,7 +302,7 @@ class ClassicSyncScreen(private val activity: Activity) {
             layout.addView(button("Quick GitHub Sign-in (Code / QR)") {
                 status.text = "Requesting code..."
                 Thread {
-                    val res = GitHubSync.startDeviceFlow()
+                    val res = GitHubAuth.startDeviceFlow()
                     activity.runOnUiThread {
                         res.fold(
                             onSuccess = { flow ->
@@ -325,7 +326,7 @@ class ClassicSyncScreen(private val activity: Activity) {
                                     val deadline = System.currentTimeMillis() + flow.expiresInSeconds * 1000L
                                     while (System.currentTimeMillis() < deadline) {
                                         Thread.sleep(interval * 1000L)
-                                        when (val poll = GitHubSync.pollDeviceFlow(activity, flow)) {
+                                        when (val poll = GitHubAuth.pollDeviceFlow(activity, flow)) {
                                             is GitHubSync.AuthPollResult.Authorized -> {
                                                 activity.runOnUiThread { showCloud() }
                                                 return@Thread
@@ -348,11 +349,11 @@ class ClassicSyncScreen(private val activity: Activity) {
 
             layout.addView(button("Open GitHub to create token (Unlimited)") {
                 runCatching {
-                    qrView.setImageBitmap(QrCode.toBitmap(GitHubSync.PAT_NEW_URL, moduleScale = 6, quietModules = 3))
+                    qrView.setImageBitmap(QrCode.toBitmap(GitHubAuth.PAT_NEW_URL, moduleScale = 6, quietModules = 3))
                     qrView.visibility = View.VISIBLE
                 }
                 val opened = runCatching {
-                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GitHubSync.PAT_NEW_URL)))
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GitHubAuth.PAT_NEW_URL)))
                     true
                 }.getOrDefault(false)
                 if (!opened) {
@@ -370,7 +371,7 @@ class ClassicSyncScreen(private val activity: Activity) {
                 if (raw.isBlank()) return@button
                 status.text = "Verifying token..."
                 Thread {
-                    val res = GitHubSync.verifyAndSaveToken(activity, raw)
+                    val res = GitHubAuth.verifyAndSaveToken(activity, raw)
                     activity.runOnUiThread {
                         when (res) {
                             is GitHubSync.AuthPollResult.Authorized -> showCloud()
@@ -385,7 +386,7 @@ class ClassicSyncScreen(private val activity: Activity) {
             return
         }
 
-        layout.addView(body("Signed in as @${account.username} (${account.repoFullName ?: GitHubSync.REPO_NAME})"))
+        layout.addView(body("Signed in as @${account.username} (${account.repoFullName ?: GitHubAuth.REPO_NAME})"))
         val autoBox = checkBox("Auto-sync in background", account.autoSync).apply {
             setOnCheckedChangeListener { _, checked -> GitHubSync.setAutoSync(activity, checked) }
         }
@@ -451,7 +452,7 @@ class ClassicSyncScreen(private val activity: Activity) {
         layout.addView(button("Upload to Cloud") { runClassicSync(GitHubSync.SyncDirection.PUSH_ONLY) })
 
         layout.addView(button("Sign out") {
-            GitHubSync.signOut(activity)
+            GitHubAuth.signOut(activity)
             showCloud()
         })
         layout.addView(button("Back") { showHome() })
@@ -567,13 +568,20 @@ class ClassicSyncScreen(private val activity: Activity) {
     private fun replace(view: View) {
         generation++
         stopPolling()
+        swappingDialog = true
         dialog?.dismiss()
+        swappingDialog = false
 
         dialog = AlertDialog.Builder(activity)
             .setView(ScrollView(activity).apply { addView(view) })
             .setNegativeButton("Close") { instance, _ -> instance.dismiss() }
             .create()
-        dialog?.show()
+        dialog?.setOnDismissListener {
+            if (!swappingDialog && DeviceSyncPlugin.currentActivity === activity) {
+                DeviceSyncPlugin.currentActivity = null
+            }
+        }
         DeviceSyncPlugin.currentActivity = activity
+        dialog?.show()
     }
 }

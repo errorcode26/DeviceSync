@@ -4,7 +4,7 @@ import android.app.Activity
 import android.os.Build
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import java.net.URLEncoder
-import java.util.UUID
+import java.security.SecureRandom
 
 /**
  * Holds the current pairing state. Either side can host or join; the role only
@@ -14,9 +14,11 @@ object SyncSession {
 
     enum class Role { NONE, HOST, GUEST }
 
+    const val PAIR_CODE_LENGTH = 6
     private const val CODE_TTL_MS = 120_000L
     private const val TOKEN_TTL_MS = 15 * 60_000L
     private const val BEACON_CACHE_MS = 3_000L
+    private val secureRandom = SecureRandom()
 
     @Volatile
     var role: Role = Role.NONE
@@ -112,11 +114,11 @@ object SyncSession {
     val tokenExpired: Boolean
         get() = tokenExpiresAt > 0L && System.currentTimeMillis() > tokenExpiresAt
 
-    /** Starts hosting and returns the 4-digit code, or null when the port is unavailable. */
+    /** Starts hosting and returns the 6-digit code, or null when the port is unavailable. */
     fun host(): String? {
         stop()
 
-        val newCode = (1000..9999).random().toString()
+        val newCode = (100_000 + secureRandom.nextInt(900_000)).toString()
         val expiry = System.currentTimeMillis() + CODE_TTL_MS
 
         val created = SyncServer(
@@ -198,7 +200,9 @@ object SyncSession {
         selected: LanDiscovery.HostInfo? = null,
         onProgress: (String) -> Unit = {},
     ): JoinResult {
-        if (!code.matches(Regex("\\d{4}"))) return JoinResult.Failure("Enter exactly 4 digits.")
+        if (!code.matches(Regex("\\d{$PAIR_CODE_LENGTH}"))) {
+            return JoinResult.Failure("Enter exactly $PAIR_CODE_LENGTH digits.")
+        }
 
         val targets: List<Pair<String, Int>> = when {
             selected != null -> listOf(selected.address to selected.port)
@@ -271,8 +275,9 @@ object SyncSession {
         val host = peerAddress ?: return null
         val sessionToken = token ?: return null
         val result = SyncHttp.getResult(
-            "http://$host:$peerPort/sync/manifest?token=$sessionToken",
-            8_000,
+            url = "http://$host:$peerPort/sync/manifest",
+            timeoutMs = 8_000,
+            headers = mapOf("Authorization" to "Bearer $sessionToken"),
         )
         val text = result.body ?: return null
         return SyncWire.decode(text)
@@ -394,5 +399,9 @@ object SyncSession {
         return beacon
     }
 
-    fun newToken(): String = UUID.randomUUID().toString().replace("-", "")
+    fun newToken(): String {
+        val bytes = ByteArray(32)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
 }

@@ -1,13 +1,20 @@
 package com.devicesync
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
 
 class SyncCloudTest {
 
@@ -280,10 +287,10 @@ class SyncCloudTest {
 
     @Test
     fun `patNewUrl includes device label and unique tag without colliding`() {
-        val urlA = GitHubSync.patNewUrl("Living Room TV", "a1b2")
-        val urlB = GitHubSync.patNewUrl("Living Room TV", "c3d4")
-        val autoA = GitHubSync.patNewUrl("Phone")
-        val autoB = GitHubSync.patNewUrl("Phone")
+        val urlA = GitHubAuth.patNewUrl("Living Room TV", "a1b2")
+        val urlB = GitHubAuth.patNewUrl("Living Room TV", "c3d4")
+        val autoA = GitHubAuth.patNewUrl("Phone")
+        val autoB = GitHubAuth.patNewUrl("Phone")
 
         assertTrue(urlA.startsWith("https://github.com/settings/tokens/new?description="))
         assertTrue(urlA.contains("Living%20Room%20TV"))
@@ -295,8 +302,8 @@ class SyncCloudTest {
 
     @Test
     fun `qr code encodes github device and token urls with valid structure and alignment`() {
-        val deviceQr = QrCode.encode(GitHubSync.VERIFICATION_URL)
-        val patQr = QrCode.encode(GitHubSync.PAT_NEW_URL)
+        val deviceQr = QrCode.encode(GitHubAuth.VERIFICATION_URL)
+        val patQr = QrCode.encode(GitHubAuth.PAT_NEW_URL)
         val longQr = QrCode.encode("https://example.invalid/" + "a".repeat(95))
 
         assertEquals(29, deviceQr.size) // Version 3
@@ -330,8 +337,8 @@ class SyncCloudTest {
 
     @Test
     fun `client id comes from BuildConfig injection cleanly`() {
-        assertEquals(BuildConfig.GITHUB_CLIENT_ID, GitHubSync.CLIENT_ID)
-        assertEquals(BuildConfig.GITHUB_CLIENT_ID.isNotBlank(), GitHubSync.hasDeviceFlowClient)
+        assertEquals(BuildConfig.GITHUB_CLIENT_ID, GitHubAuth.CLIENT_ID)
+        assertEquals(BuildConfig.GITHUB_CLIENT_ID.isNotBlank(), GitHubAuth.hasDeviceFlowClient)
     }
 
     @Test
@@ -619,5 +626,475 @@ class SyncCloudTest {
         val out = GitHubSync.buildOutgoingPayload(mergedLocalWithDeletes, remotePayload, SyncScope.ALL)
         assertEquals(listOf("FailedDownloadExt"), out.plugins.map { it.internalName })
         assertEquals(listOf("https://example.test/deferred/repo.json"), out.repos)
+    }
+
+    @Test
+    fun `json helper serializes lists and maps and parses arrays`() {
+        val raw = GitHubJson.objString(
+            listOf(
+                "message" to "chore: test",
+                "parents" to emptyList<String>(),
+                "tree" to listOf(
+                    mapOf("path" to "sync_reset.json", "mode" to "100644", "type" to "blob", "content" to "{\"ok\":true}")
+                ),
+            )
+        )
+        val parsed = GitHubJson.parseObject(raw)
+        assertNotNull(parsed)
+        assertEquals(emptyList<Any?>(), GitHubJson.arr(parsed, "parents"))
+        val tree = GitHubJson.arr(parsed, "tree")
+        assertNotNull(tree)
+        assertEquals(1, tree!!.size)
+        @Suppress("UNCHECKED_CAST")
+        val entry = tree[0] as Map<String, Any?>
+        assertTrue(entry.isNotEmpty())
+        assertEquals("sync_reset.json", GitHubJson.str(entry, "path"))
+        assertEquals("{\"ok\":true}", GitHubJson.str(entry, "content"))
+
+        val arrParsed = GitHubJson.parseArray("""[{"name":"base.ds1","sha":"s1"},{"name":"dev_h-1.ds1","sha":"s2"}]""")
+        assertNotNull(arrParsed)
+        assertEquals(2, arrParsed!!.size)
+        @Suppress("UNCHECKED_CAST")
+        assertEquals("base.ds1", GitHubJson.str(arrParsed[0] as Map<String, Any?>, "name"))
+    }
+
+    @Test
+    fun `wire encodes dbEpoch only when positive and contentDigest reflects it`() {
+        val preReset = SyncPayload(device = "Phone", dbEpoch = 0L)
+        val postReset = SyncPayload(device = "Phone", dbEpoch = 1733212345678L)
+
+        val preWire = SyncWire.encode(preReset)
+        val postWire = SyncWire.encode(postReset)
+        assertFalse(preWire.contains("epoch="))
+        assertTrue(postWire.contains("epoch=1733212345678"))
+
+        val decoded = SyncWire.decode(postWire)
+        assertNotNull(decoded)
+        assertEquals(1733212345678L, decoded!!.dbEpoch)
+        assertNotEquals(GitHubSync.contentDigest(preReset), GitHubSync.contentDigest(postReset))
+    }
+
+    @Test
+    fun `apiRequest supports HTTP PATCH with chunked responses`() {
+        val captured = CopyOnWriteArrayList<String>()
+        val server = ServerSocket(0)
+        val thread = Thread {
+            server.accept().use { sock ->
+                val rawReq = readRawHttpRequest(sock.getInputStream())
+                captured += rawReq
+                val json = """{"ref":"refs/heads/main","object":{"sha":"newsha1"}}"""
+                val chunkHex = json.toByteArray(Charsets.UTF_8).size.toString(16)
+                val response = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Transfer-Encoding: chunked\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(chunkHex).append("\r\n")
+                    append(json).append("\r\n")
+                    append("0\r\n\r\n")
+                }
+                sock.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                sock.getOutputStream().flush()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val res = SyncHttp.apiRequest(
+                url = "$base/repos/a/b/git/refs/heads/main",
+                method = "PATCH",
+                jsonBody = """{"sha":"newsha1","force":true}""",
+                headers = mapOf("Authorization" to "Bearer tok"),
+            )
+            assertTrue(res.ok)
+            assertEquals(200, res.code)
+            assertEquals("newsha1", GitHubJson.str(GitHubJson.obj(GitHubJson.parseObject(res.body!!), "object"), "sha"))
+            assertTrue(captured.single().startsWith("PATCH /repos/a/b/git/refs/heads/main HTTP/1.1"))
+            assertTrue(captured.single().contains(""""force":true"""))
+        } finally {
+            server.close()
+            thread.join(1_000)
+        }
+    }
+
+    @Test
+    fun `squashCommitHistory compacts commit chain skips single root and aborts on concurrent push`() {
+        val ctx = InMemoryTestContext()
+        GitHubAuth.prefs(ctx).edit().putString(GitHubAuth.KEY_REPO_BRANCH, "main").apply()
+
+        var headSha = "commit2"
+        var parentsJson = """[{"sha":"commit1"}]"""
+        var shiftHeadOnCommitRead = false
+        val requests = CopyOnWriteArrayList<String>()
+
+        val server = ServerSocket(0)
+        val running = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val raw = readRawHttpRequest(s.getInputStream())
+                    val firstLine = raw.lineSequence().firstOrNull().orEmpty()
+                    requests += firstLine
+                    val parts = firstLine.split(' ')
+                    val method = parts.getOrElse(0) { "" }
+                    val path = parts.getOrElse(1) { "" }
+                    val body = when {
+                        method == "GET" && path == "/repos/a/b/git/ref/heads/main" ->
+                            """{"object":{"sha":"$headSha"}}"""
+                        method == "GET" && path == "/repos/a/b/git/commits/$headSha" -> {
+                            val b = """{"sha":"$headSha","tree":{"sha":"tree9"},"parents":$parentsJson}"""
+                            if (shiftHeadOnCommitRead) headSha = "concurrentCommit3"
+                            b
+                        }
+                        method == "POST" && path == "/repos/a/b/git/commits" ->
+                            """{"sha":"rootCommit99"}"""
+                        method == "PATCH" && path == "/repos/a/b/git/refs/heads/main" -> {
+                            headSha = "rootCommit99"
+                            """{"object":{"sha":"rootCommit99"}}"""
+                        }
+                        else -> """{}"""
+                    }
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+
+            // 1. Multi-parent commit gets squashed into a single orphan root commit.
+            val compacted = GitHubRepoStore.squashCommitHistory(ctx, "tok", "a/b", expectedHeadCommitSha = "commit2", apiBaseUrl = base)
+            assertEquals(GitHubRepoStore.SquashResult.COMPACTED, compacted.getOrThrow())
+            assertTrue(requests.any { it.startsWith("PATCH /repos/a/b/git/refs/heads/main") })
+            assertEquals("rootCommit99", GitHubAuth.prefs(ctx).getString(GitHubAuth.KEY_LAST_COMMIT_SHA, null))
+
+            // 2. Single-parentless commit is skipped cleanly without extra commits.
+            requests.clear()
+            parentsJson = "[]"
+            val alreadyClean = GitHubRepoStore.squashCommitHistory(ctx, "tok", "a/b", apiBaseUrl = base)
+            assertEquals(GitHubRepoStore.SquashResult.ALREADY_SINGLE_COMMIT, alreadyClean.getOrThrow())
+            assertFalse(requests.any { it.startsWith("POST ") || it.startsWith("PATCH ") })
+
+            // 3. Concurrent peer push detected right before PATCH aborts without touching main branch.
+            requests.clear()
+            headSha = "commit10"
+            parentsJson = """[{"sha":"commit9"}]"""
+            shiftHeadOnCommitRead = true
+            val aborted = GitHubRepoStore.squashCommitHistory(ctx, "tok", "a/b", expectedHeadCommitSha = "commit10", apiBaseUrl = base)
+            assertEquals(GitHubRepoStore.SquashResult.SKIPPED_CONCURRENT_PUSH, aborted.getOrThrow())
+            assertFalse(requests.any { it.startsWith("PATCH ") })
+        } finally {
+            server.close()
+            running.join(1_000)
+        }
+    }
+
+    @Test
+    fun `resetCloudDatabase writes sentinel root commit and fetchResetEpoch parses it`() {
+        val ctx = InMemoryTestContext()
+        GitHubAuth.prefs(ctx).edit().putString(GitHubAuth.KEY_REPO_BRANCH, "main").apply()
+
+        var savedSentinelContent = ""
+        val requests = CopyOnWriteArrayList<String>()
+        val server = ServerSocket(0)
+        val running = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val raw = readRawHttpRequest(s.getInputStream())
+                    val firstLine = raw.lineSequence().firstOrNull().orEmpty()
+                    val bodySection = raw.substringAfter("\r\n\r\n", "")
+                    requests += firstLine
+                    val parts = firstLine.split(' ')
+                    val method = parts.getOrElse(0) { "" }
+                    val path = parts.getOrElse(1) { "" }
+                    var code = 200
+                    val respBody = when {
+                        method == "POST" && path == "/repos/a/b/git/trees" -> {
+                            assertFalse(bodySection.contains("base_tree"))
+                            val treeArr = GitHubJson.arr(GitHubJson.parseObject(bodySection), "tree").orEmpty()
+                            @Suppress("UNCHECKED_CAST")
+                            savedSentinelContent = GitHubJson.str(treeArr.firstOrNull() as? Map<String, Any?>, "content").orEmpty()
+                            """{"sha":"emptyTree1"}"""
+                        }
+                        method == "POST" && path == "/repos/a/b/git/commits" ->
+                            """{"sha":"resetCommit1"}"""
+                        method == "PATCH" && path == "/repos/a/b/git/refs/heads/main" ->
+                            """{"object":{"sha":"resetCommit1"}}"""
+                        method == "GET" && path == "/repos/a/b/contents/${GitHubAuth.RESET_SENTINEL_PATH}" -> {
+                            val b64 = Base64Codec.encode(savedSentinelContent.toByteArray(Charsets.UTF_8))
+                            """{"content":"$b64"}"""
+                        }
+                        else -> {
+                            code = 404
+                            "{}"
+                        }
+                    }
+                    val resp = "HTTP/1.1 $code OK\r\nContent-Length: ${respBody.length}\r\nConnection: close\r\n\r\n$respBody"
+                    s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val commitRes = GitHubRepoStore.resetCloudDatabase(
+                context = ctx,
+                token = "tok",
+                repoFullName = "a/b",
+                deviceName = "Pixel 9",
+                resetAtMs = 1733999888777L,
+                apiBaseUrl = base,
+            )
+            assertEquals("resetCommit1", commitRes.getOrThrow())
+            assertEquals("resetCommit1", GitHubAuth.prefs(ctx).getString(GitHubAuth.KEY_LAST_COMMIT_SHA, null))
+
+            val sentinel = GitHubRepoStore.fetchResetEpoch(ctx, "tok", "a/b", apiBaseUrl = base).getOrThrow()
+            assertNotNull(sentinel)
+            assertEquals(1733999888777L, sentinel!!.resetAt)
+            assertEquals("Pixel 9", sentinel.device)
+
+            // Confirm ledger.clearAll and clearAllCaches wipe cached sync entries cleanly.
+            val ledger = SyncLedger(ctx, account = "0")
+            ledger.commitWithTimes(mapOf(1 to 100L), mapOf(2 to 200L))
+            ledger.storeRepoTombstones(listOf(KeyTombstone("https://example.test/r.json", 500L)))
+            GitHubAuth.prefs(ctx).edit().putString("etag_0", "\"e1\"").putInt(GitHubAuth.KEY_PUSH_COUNT, 12).apply()
+
+            ledger.clearAll()
+            GitHubRepoStore.clearAllCaches(ctx)
+            assertTrue(ledger.knownHistory().isEmpty())
+            assertTrue(ledger.repoTombstones().isEmpty())
+            assertNull(GitHubAuth.prefs(ctx).getString("etag_0", null))
+            assertEquals(0, GitHubAuth.prefs(ctx).getInt(GitHubAuth.KEY_PUSH_COUNT, 0))
+            assertEquals("main", GitHubAuth.prefs(ctx).getString(GitHubAuth.KEY_REPO_BRANCH, null))
+        } finally {
+            server.close()
+            running.join(1_000)
+        }
+    }
+
+    @Test
+    fun `fetchDeviceStore skips unchanged blob SHAs handles 304 and folds per-device deltas atomically`() {
+        val ctx = InMemoryTestContext()
+        GitHubAuth.prefs(ctx).edit().putString(GitHubAuth.KEY_REPO_BRANCH, "main").apply()
+
+        val baseWire = SyncWire.encode(SyncPayload(device = "Seed", repos = listOf("https://example.test/base.json"), repoUpdatedAt = mapOf("https://example.test/base.json" to 100L)))
+        val tvWire = SyncWire.encode(SyncPayload(device = "TV", watchedEpisodes = listOf(WatchedEpisodeRecord(88, 5_000L))))
+        var tvSha = "shaTv1"
+        var dirEtag = "\"dirEtag1\""
+        var baseExistsAfterFold = false
+        val requests = CopyOnWriteArrayList<String>()
+
+        val server = ServerSocket(0)
+        val running = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val raw = readRawHttpRequest(s.getInputStream())
+                    val firstLine = raw.lineSequence().firstOrNull().orEmpty()
+                    val ifNoneMatch = raw.lineSequence()
+                        .firstOrNull { it.startsWith("If-None-Match:", ignoreCase = true) }
+                        ?.substringAfter(':')
+                        ?.trim()
+                    val bodySection = raw.substringAfter("\r\n\r\n", "")
+                    requests += firstLine
+                    val parts = firstLine.split(' ')
+                    val method = parts.getOrElse(0) { "" }
+                    val path = parts.getOrElse(1) { "" }
+
+                    var status = "200 OK"
+                    var extraHeaders = ""
+                    val respBody = when {
+                        method == "GET" && path == "/repos/a/b/contents/p_0" && ifNoneMatch == dirEtag -> {
+                            status = "304 Not Modified"
+                            extraHeaders = "ETag: $dirEtag\r\n"
+                            ""
+                        }
+                        method == "GET" && path == "/repos/a/b/contents/p_0" -> {
+                            extraHeaders = "ETag: $dirEtag\r\n"
+                            if (baseExistsAfterFold) {
+                                """[{"name":"base.ds1","sha":"shaBase2","type":"file"}]"""
+                            } else {
+                                """[{"name":"base.ds1","sha":"shaBase1","type":"file"},{"name":"dev_h-tv.ds1","sha":"$tvSha","type":"file"}]"""
+                            }
+                        }
+                        method == "GET" && path == "/repos/a/b/contents/p_0/base.ds1" -> {
+                            val b64 = Base64Codec.encode(baseWire.toByteArray(Charsets.UTF_8))
+                            """{"sha":"shaBase1","content":"$b64"}"""
+                        }
+                        method == "GET" && path == "/repos/a/b/contents/p_0/dev_h-tv.ds1" -> {
+                            val b64 = Base64Codec.encode(tvWire.toByteArray(Charsets.UTF_8))
+                            """{"sha":"$tvSha","content":"$b64"}"""
+                        }
+                        method == "GET" && path == "/repos/a/b/git/ref/heads/main" ->
+                            """{"object":{"sha":"head1"}}"""
+                        method == "GET" && path == "/repos/a/b/git/commits/head1" ->
+                            """{"sha":"head1","tree":{"sha":"treeHead1"},"parents":[{"sha":"head0"}]}"""
+                        method == "POST" && path == "/repos/a/b/git/trees" -> {
+                            assertTrue(bodySection.contains("base_tree"))
+                            assertTrue(bodySection.contains("dev_h-tv.ds1"))
+                            assertTrue(bodySection.contains("null"))
+                            baseExistsAfterFold = true
+                            """{"sha":"treeFolded","tree":[{"path":"p_0/base.ds1","sha":"shaBase2"}]}"""
+                        }
+                        method == "POST" && path == "/repos/a/b/git/commits" ->
+                            """{"sha":"foldCommit2"}"""
+                        method == "PATCH" && path == "/repos/a/b/git/refs/heads/main" ->
+                            """{"object":{"sha":"foldCommit2"}}"""
+                        else -> "{}"
+                    }
+                    val resp = "HTTP/1.1 $status\r\n${extraHeaders}Content-Length: ${respBody.length}\r\nConnection: close\r\n\r\n$respBody"
+                    s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+
+            // 1. First fetch downloads base.ds1 + dev_h-tv.ds1 and folds them cleanly.
+            val first = GitHubRepoStore.fetchDeviceStore(ctx, "tok", "a/b", 0, "h-phone", useEtag = true, apiBaseUrl = base).getOrThrow()
+            assertFalse(first.notModified)
+            assertEquals(listOf("https://example.test/base.json"), first.mergedPayload?.repos)
+            assertEquals(listOf(88), first.mergedPayload?.watchedEpisodes?.map { it.id })
+            assertEquals(3, requests.size)
+
+            // 2. Subsequent poll with unchanged ETag returns 304 without downloading ANY file!
+            requests.clear()
+            val second = GitHubRepoStore.fetchDeviceStore(ctx, "tok", "a/b", 0, "h-phone", useEtag = true, apiBaseUrl = base).getOrThrow()
+            assertTrue(second.notModified)
+            assertEquals(listOf(88), second.mergedPayload?.watchedEpisodes?.map { it.id })
+            assertEquals(1, requests.size)
+
+            // 3. Even if directory ETag changes (e.g. a 3rd file appeared), unchanged blobs are NOT re-fetched!
+            requests.clear()
+            dirEtag = "\"dirEtag2\""
+            val third = GitHubRepoStore.fetchDeviceStore(ctx, "tok", "a/b", 0, "h-phone", useEtag = true, apiBaseUrl = base).getOrThrow()
+            assertFalse(third.notModified)
+            assertEquals(1, requests.size) // Only GET /contents/p_0; neither base.ds1 nor dev_h-tv.ds1 was downloaded!
+
+            // 4. Atomic fold writes base.ds1 + null-deletes dev_h-tv.ds1 + moves HEAD cleanly.
+            val foldedWire = SyncWire.encode(first.mergedPayload!!)
+            val foldOutcome = GitHubRepoStore.foldProfileStore(
+                context = ctx,
+                token = "tok",
+                repoFullName = "a/b",
+                accountIndex = 0,
+                foldedBaseWire = foldedWire,
+                expectedDeltaFiles = first.deltaFiles,
+                expectedBaseSha = first.baseSha,
+                squashCommitHistory = true,
+                apiBaseUrl = base,
+            ).getOrThrow()
+            assertEquals(GitHubRepoStore.SquashResult.COMPACTED, foldOutcome)
+            assertEquals("shaBase2", GitHubAuth.prefs(ctx).getString("pfile_sha_0_base.ds1", null))
+        } finally {
+            server.close()
+            running.join(1_000)
+        }
+    }
+
+    private fun readRawHttpRequest(input: java.io.InputStream): String {
+        val bis = BufferedInputStream(input)
+        val headerBuf = ByteArrayOutputStream()
+        val window = ByteArray(4)
+        var matched = 0
+        while (true) {
+            val b = bis.read()
+            if (b == -1) break
+            headerBuf.write(b)
+            window[0] = window[1]
+            window[1] = window[2]
+            window[2] = window[3]
+            window[3] = b.toByte()
+            matched++
+            if (matched >= 4 && window[0] == '\r'.code.toByte() && window[1] == '\n'.code.toByte() &&
+                window[2] == '\r'.code.toByte() && window[3] == '\n'.code.toByte()
+            ) {
+                break
+            }
+        }
+        val headerStr = headerBuf.toString(Charsets.ISO_8859_1.name())
+        val contentLength = headerStr.lineSequence()
+            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.toIntOrNull()
+            ?: 0
+        if (contentLength <= 0) return headerStr
+        val bodyBytes = ByteArray(contentLength)
+        var off = 0
+        while (off < contentLength) {
+            val r = bis.read(bodyBytes, off, contentLength - off)
+            if (r <= 0) break
+            off += r
+        }
+        return headerStr + String(bodyBytes, 0, off, Charsets.UTF_8)
+    }
+
+    private class InMemoryTestContext : ContextWrapper(null) {
+        private val stores = HashMap<String, InMemorySharedPreferences>()
+
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+            stores.getOrPut(name) { InMemorySharedPreferences() }
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = linkedMapOf<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = data[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = data[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = data[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val ops = mutableListOf<() -> Unit>()
+            private var clearFirst = false
+
+            override fun putString(key: String?, value: String?) = apply {
+                if (key != null) ops += { if (value == null) data.remove(key) else data[key] = value }
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+                if (key != null) ops += { if (values == null) data.remove(key) else data[key] = values.toSet() }
+            }
+            override fun putInt(key: String?, value: Int) = apply {
+                if (key != null) ops += { data[key] = value }
+            }
+            override fun putLong(key: String?, value: Long) = apply {
+                if (key != null) ops += { data[key] = value }
+            }
+            override fun putFloat(key: String?, value: Float) = apply {
+                if (key != null) ops += { data[key] = value }
+            }
+            override fun putBoolean(key: String?, value: Boolean) = apply {
+                if (key != null) ops += { data[key] = value }
+            }
+            override fun remove(key: String?) = apply {
+                if (key != null) ops += { data.remove(key) }
+            }
+            override fun clear() = apply {
+                clearFirst = true
+                ops.clear()
+            }
+            override fun commit(): Boolean {
+                if (clearFirst) data.clear()
+                ops.forEach { it() }
+                return true
+            }
+            override fun apply() {
+                commit()
+            }
+        }
     }
 }

@@ -91,21 +91,6 @@ class SyncLedger(
         if (changed) setWatchedTimes(updated)
     }
 
-    fun addHistoryTombstones(ids: Collection<Int>, time: Long) {
-        if (ids.isEmpty()) return
-        storeTombstones(key(KEY_HISTORY_TOMBSTONES), ids.map { Tombstone(it, time) })
-    }
-
-    fun addBookmarkTombstones(ids: Collection<Int>, time: Long) {
-        if (ids.isEmpty()) return
-        storeTombstones(key(KEY_BOOKMARK_TOMBSTONES), ids.map { Tombstone(it, time) })
-    }
-
-    fun addWatchedTombstones(ids: Collection<Int>, time: Long) {
-        if (ids.isEmpty()) return
-        storeTombstones(key(KEY_WATCHED_TOMBSTONES), ids.map { Tombstone(it, time) })
-    }
-
     fun storeHistoryTombstones(tombstones: Collection<Tombstone>) {
         storeTombstones(key(KEY_HISTORY_TOMBSTONES), tombstones)
     }
@@ -196,6 +181,27 @@ class SyncLedger(
         removeKeyTombstones(KEY_REPO_TOMBSTONES, keys)
     }
 
+    /** Sweeps tombstones past the 180-day TTL from disk even when no new tombstones arrive. */
+    fun pruneExpiredTombstones(now: Long = System.currentTimeMillis()) {
+        val cutoff = now - TOMBSTONE_TTL_MS
+        listOf(key(KEY_HISTORY_TOMBSTONES), key(KEY_BOOKMARK_TOMBSTONES), key(KEY_WATCHED_TOMBSTONES)).forEach { prefKey ->
+            val raw = prefs.getString(prefKey, "") ?: return@forEach
+            if (raw.isBlank()) return@forEach
+            val kept = readIdTimeMap(prefKey, cutoff)
+            if (kept.size < raw.split(';').count { it.isNotBlank() }) {
+                writeIdTimeMap(prefKey, kept)
+            }
+        }
+        listOf(KEY_PLUGIN_TOMBSTONES, KEY_REPO_TOMBSTONES).forEach { prefKey ->
+            val raw = prefs.getString(prefKey, "") ?: return@forEach
+            if (raw.isBlank()) return@forEach
+            val kept = readStringTimeMap(prefKey, cutoff)
+            if (kept.size < raw.lineSequence().count { it.isNotBlank() }) {
+                writeStringTimeMap(prefKey, kept)
+            }
+        }
+    }
+
     /** Clears only this account's ledger, never the other profiles. */
     fun reset() {
         prefs.edit()
@@ -208,6 +214,11 @@ class SyncLedger(
             .remove(key(KEY_BOOKMARK_TOMBSTONES))
             .remove(key(KEY_WATCHED_TOMBSTONES))
             .apply()
+    }
+
+    /** Wipes every profile's ledger and global plugin/repo baselines (e.g. after Cloud DB reset). */
+    fun clearAll() {
+        prefs.edit().clear().apply()
     }
 
     private fun readTombstones(prefKey: String): List<Tombstone> {

@@ -14,16 +14,18 @@ import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import java.lang.ref.WeakReference
 
 /**
  * Lightweight, non-focusable, non-blocking top status pill for background/startup sync.
- * Safe for both Android TV (never steals D-pad focus) and mobile (respects status bar/cutout).
+ * Attaches to the window decor overlay with high elevation and falls back to Toast if unattached.
  */
 internal object SyncStatusBanner {
 
     private val handler = Handler(Looper.getMainLooper())
     private var bannerRef: WeakReference<View>? = null
+    private var toastRef: WeakReference<Toast>? = null
     private var hideRunnable: Runnable? = null
 
     fun show(
@@ -31,7 +33,7 @@ internal object SyncStatusBanner {
         text: String,
         inProgress: Boolean,
         isError: Boolean = false,
-        autoHideMs: Long = 0L,
+        autoHideMs: Long = 2_200L,
     ) {
         if (activity == null || activity.isFinishing || activity.isDestroyed) return
         handler.post {
@@ -39,11 +41,18 @@ internal object SyncStatusBanner {
             // Don't float over DeviceSync's own full-screen overlay.
             if (DeviceSyncPlugin.currentActivity === activity) return@post
 
-            val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return@post
-            val decor = activity.window?.decorView
-            cancelPendingHide()
+            val decor = activity.window?.decorView as? ViewGroup
+            val host = (decor as? FrameLayout)
+                ?: activity.findViewById<ViewGroup>(android.R.id.content)
+            if (host == null || (decor != null && !decor.isAttachedToWindow)) {
+                showFallbackToast(activity, text, autoHideMs)
+                return@post
+            }
 
+            cancelPendingHide()
             removeCurrentBanner()
+            toastRef?.get()?.cancel()
+            toastRef = null
 
             fun dp(value: Float): Int = TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP,
@@ -69,7 +78,8 @@ internal object SyncStatusBanner {
                 gravity = Gravity.CENTER_VERTICAL
                 background = pillBg
                 setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
-                elevation = dp(8f).toFloat()
+                elevation = dp(24f).toFloat()
+                translationZ = dp(24f).toFloat()
                 isFocusable = false
                 isFocusableInTouchMode = false
                 isClickable = false
@@ -103,7 +113,7 @@ internal object SyncStatusBanner {
             }
             row.addView(label)
 
-            val topMargin = computeTopInset(decor, content) + dp(10f)
+            val topMargin = computeTopInset(decor, host) + dp(10f)
             val lp = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -114,7 +124,14 @@ internal object SyncStatusBanner {
                 rightMargin = dp(16f)
             }
 
-            content.addView(row, lp)
+            val attached = runCatching {
+                host.addView(row, lp)
+                row.bringToFront()
+            }.isSuccess
+            if (!attached) {
+                showFallbackToast(activity, text, autoHideMs)
+                return@post
+            }
             bannerRef = WeakReference(row)
 
             if (autoHideMs > 0L) {
@@ -125,10 +142,22 @@ internal object SyncStatusBanner {
         }
     }
 
+    private fun showFallbackToast(activity: Activity, text: String, autoHideMs: Long) {
+        runCatching {
+            toastRef?.get()?.cancel()
+            val dur = if (autoHideMs > 2_500L) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            val toast = Toast.makeText(activity.applicationContext, text, dur)
+            toastRef = WeakReference(toast)
+            toast.show()
+        }
+    }
+
     fun hide() {
         handler.post {
             cancelPendingHide()
             removeCurrentBanner()
+            toastRef?.get()?.cancel()
+            toastRef = null
         }
     }
 

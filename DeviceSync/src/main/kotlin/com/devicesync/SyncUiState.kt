@@ -77,8 +77,10 @@ internal data class UiState(
     val selfDeviceId: String = "",
     val deviceLabelInput: String = "",
     val showDeviceRename: Boolean = false,
+    val cloudMaintenanceBusy: Boolean = false,
+    val cloudNotice: String? = null,
 ) {
-    val anySyncing: Boolean get() = syncing || cloudSyncing
+    val anySyncing: Boolean get() = syncing || cloudSyncing || cloudMaintenanceBusy
 }
 
 /**
@@ -100,11 +102,11 @@ internal class SyncUiController(
     private var tokenDropServer: LocalTokenDropServer? = null
 
     fun start() {
-        val account = runCatching { GitHubSync.accountState(activity) }.getOrNull()
-        val profiles = runCatching { GitHubSync.localProfiles(activity) }.getOrElse { emptyList() }
-        val devId = runCatching { GitHubSync.deviceId(activity) }.getOrDefault("")
-        val customLabel = runCatching { GitHubSync.customDeviceName(activity) }.getOrDefault("")
-        runCatching { GitHubSync.deviceName(activity) }
+        val account = GitHubSync.accountState(activity)
+        val profiles = GitHubSync.localProfiles(activity)
+        val devId = GitHubSync.deviceId(activity)
+        val customLabel = GitHubSync.customDeviceName(activity)
+        GitHubSync.deviceName(activity)
         state.value = state.value.copy(
             cloudAccount = account,
             localProfiles = profiles,
@@ -112,7 +114,7 @@ internal class SyncUiController(
             deviceLabelInput = customLabel,
         )
         refreshLocalSummary()
-        if (account?.signedIn == true) {
+        if (account.signedIn) {
             loadCloudPreview(clearFirst = true)
         }
 
@@ -145,23 +147,21 @@ internal class SyncUiController(
 
     fun refreshLocalSummary() {
         Thread {
-            val summary = try {
+            val summary = runCatching {
                 LocalSummary(
                     deviceName = SyncSession.deviceName,
                     accountName = SyncData.currentAccountName(),
                     accountIndex = DataStoreHelper.selectedKeyIndex,
                     inventory = SyncData.inventory(),
                 )
-            } catch (_: Throwable) {
-                null
-            }
-            val cloud = runCatching { GitHubSync.accountState(activity) }.getOrNull()
-            val profiles = runCatching { GitHubSync.localProfiles(activity) }.getOrElse { emptyList() }
+            }.getOrNull()
+            val cloud = GitHubSync.accountState(activity)
+            val profiles = GitHubSync.localProfiles(activity)
             handler.post {
                 if (!closed) {
                     state.value = state.value.copy(
                         localSummary = summary ?: state.value.localSummary,
-                        cloudAccount = cloud ?: state.value.cloudAccount,
+                        cloudAccount = cloud,
                         localProfiles = if (profiles.isNotEmpty()) profiles else state.value.localProfiles,
                     )
                 }
@@ -348,7 +348,7 @@ internal class SyncUiController(
 
     fun setCode(value: String) {
         state.value = state.value.copy(
-            code = value.filter { it.isDigit() }.take(4),
+            code = value.filter { it.isDigit() }.take(SyncSession.PAIR_CODE_LENGTH),
             error = null,
         )
     }
@@ -356,8 +356,8 @@ internal class SyncUiController(
     fun joinWifi() {
         val current = state.value
         if (current.busy) return
-        if (current.code.length != 4) {
-            state.value = current.copy(error = "Enter the 4-digit code shown on the host device.")
+        if (current.code.length != SyncSession.PAIR_CODE_LENGTH) {
+            state.value = current.copy(error = "Enter the ${SyncSession.PAIR_CODE_LENGTH}-digit code shown on the host device.")
             return
         }
         val manual = current.manualAddress.ifBlank { null }
@@ -528,7 +528,7 @@ internal class SyncUiController(
             cloudError = null,
         )
         Thread {
-            val started = GitHubSync.startDeviceFlow()
+            val started = GitHubAuth.startDeviceFlow()
             handler.post {
                 if (closed || gen != authGeneration) return@post
                 started.fold(
@@ -570,7 +570,7 @@ internal class SyncUiController(
                 }
                 if (closed || gen != authGeneration) break
 
-                when (val poll = GitHubSync.pollDeviceFlow(activity, session)) {
+                when (val poll = GitHubAuth.pollDeviceFlow(activity, session)) {
                     is GitHubSync.AuthPollResult.Authorized -> {
                         val account = GitHubSync.accountState(activity)
                         handler.post {
@@ -653,12 +653,12 @@ internal class SyncUiController(
         tokenDropServer = null
         state.value = state.value.copy(tokenDropUrl = null, tokenDropNote = null)
 
-        val devName = runCatching { GitHubSync.deviceName(activity) }.getOrDefault(SyncSession.deviceName)
+        val devName = GitHubSync.deviceName(activity)
         Thread({
             val server = LocalTokenDropServer(
                 deviceName = devName,
-                githubTokenUrl = GitHubSync.patNewUrl(devName),
-                onValidateToken = { token -> GitHubSync.verifyAndSaveToken(activity, token) },
+                githubTokenUrl = GitHubAuth.patNewUrl(devName),
+                onValidateToken = { token -> GitHubAuth.verifyAndSaveToken(activity, token) },
                 onAccepted = { auth ->
                     handler.post {
                         if (closed || gen != tokenDropGeneration) return@post
@@ -713,7 +713,7 @@ internal class SyncUiController(
         if (raw.isBlank() || state.value.cloudStartingAuth) return
         state.value = state.value.copy(cloudStartingAuth = true, cloudError = null)
         Thread {
-            val res = GitHubSync.verifyAndSaveToken(activity, raw)
+            val res = GitHubAuth.verifyAndSaveToken(activity, raw)
             handler.post {
                 if (closed) return@post
                 when (res) {
@@ -748,6 +748,55 @@ internal class SyncUiController(
     fun setAutoSyncPlugins(enabled: Boolean) {
         GitHubSync.setAutoSyncPlugins(activity, enabled)
         state.value = state.value.copy(cloudAccount = GitHubSync.accountState(activity))
+    }
+
+    fun setCommitSquashEvery(every: Int) {
+        GitHubSync.setCommitSquashEvery(activity, every)
+        state.value = state.value.copy(cloudAccount = GitHubSync.accountState(activity))
+    }
+
+    fun cleanCommitHistoryNow() {
+        val current = state.value
+        if (current.anySyncing) return
+        state.value = current.copy(cloudMaintenanceBusy = true, cloudError = null, cloudNotice = null)
+        Thread {
+            val res = GitHubSync.cleanCommitHistoryNow(activity)
+            handler.post {
+                if (closed) return@post
+                state.value = state.value.copy(
+                    cloudMaintenanceBusy = false,
+                    cloudAccount = GitHubSync.accountState(activity),
+                    cloudError = res.exceptionOrNull()?.message,
+                    cloudNotice = res.getOrNull(),
+                )
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    fun resetCloudDatabase() {
+        val current = state.value
+        if (current.anySyncing) return
+        state.value = current.copy(
+            cloudMaintenanceBusy = true,
+            cloudError = null,
+            cloudNotice = null,
+            cloudResult = null,
+        )
+        Thread {
+            val res = GitHubSync.resetCloudDatabase(activity)
+            handler.post {
+                if (closed) return@post
+                state.value = state.value.copy(
+                    cloudMaintenanceBusy = false,
+                    cloudAccount = GitHubSync.accountState(activity),
+                    cloudPreview = if (res.isSuccess) null else state.value.cloudPreview,
+                    cloudError = res.exceptionOrNull()?.message,
+                    cloudNotice = res.getOrNull(),
+                )
+                refreshLocalSummary()
+                if (res.isSuccess) loadCloudPreview(clearFirst = true)
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     fun loadCloudPreview(clearFirst: Boolean = true) {
@@ -805,7 +854,7 @@ internal class SyncUiController(
         action: (SyncScope, (String, Float) -> Unit) -> SyncResult,
     ) {
         val current = state.value
-        if (current.cloudSyncing) return
+        if (current.anySyncing) return
         if (!current.scope.any) {
             state.value = current.copy(cloudError = "Select at least one category to sync.")
             return
@@ -816,6 +865,7 @@ internal class SyncUiController(
             cloudProgressText = initialText,
             cloudResult = null,
             cloudError = null,
+            cloudNotice = null,
         )
         Thread {
             val result = action(current.scope) { msg, frac ->
@@ -904,16 +954,21 @@ internal class SyncUiController(
         state.value = state.value.copy(cloudError = null)
     }
 
+    fun clearCloudNotice() {
+        state.value = state.value.copy(cloudNotice = null)
+    }
+
     fun signOutCloud() {
-        if (state.value.cloudSyncing) return
+        if (state.value.anySyncing) return
         authGeneration++
-        GitHubSync.signOut(activity)
+        GitHubAuth.signOut(activity)
         state.value = state.value.copy(
             cloudAccount = GitHubSync.accountState(activity),
             deviceFlow = null,
             cloudPreview = null,
             cloudResult = null,
             cloudError = null,
+            cloudNotice = null,
         )
     }
 }
