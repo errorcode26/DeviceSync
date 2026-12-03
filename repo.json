@@ -1,0 +1,8 @@
+{
+  "name": "DeviceSync Repository",
+  "description": "Local network sync plugin for CloudStream 3",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/errorcode26/DeviceSync/builds/plugins.json"
+  ]
+}
