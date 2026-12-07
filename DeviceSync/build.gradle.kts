@@ -62,6 +62,12 @@ dependencies {
     // full-screen overlay is open.
     compileOnly("androidx.activity:activity:1.9.3")
 
+    // Provided by CloudStream at runtime; declared explicitly so standalone CI builds resolve them.
+    compileOnly("com.fasterxml.jackson.core:jackson-databind:2.13.1")
+    compileOnly("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.13.1")
+    testImplementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     // The Compose compiler plugin is applied to every Kotlin source set, so
     // the unit-test compilation also needs the runtime on its classpath even
     // though the tests themselves are plain JVM code.
