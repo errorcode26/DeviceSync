@@ -147,7 +147,7 @@ internal object GitHubRepoStore {
             timeoutMs = 12_000,
         )
 
-        observeRateLimitHeaders(context, res)
+        GitHubGitApi.observeRateLimitHeaders(context, res)
 
         if (res.code == 304) {
             val cachedWire = prefs.getString("cached_wire_$accountIndex", null)
@@ -179,7 +179,11 @@ internal object GitHubRepoStore {
         val json = GitHubJson.parseObject(res.body)
             ?: return Result.failure(IllegalStateException("Malformed GitHub response"))
         val sha = GitHubJson.str(json, "sha")
-        val wire = decodeContentUtf8(json)
+        val wire = try {
+            GitHubGitApi.decodeContentUtf8(context, json)
+        } catch (locked: CloudCrypto.LockedException) {
+            return Result.failure(locked)
+        }
         val strictPayload = wire?.let { SyncWire.decode(it) }
 
         if (strictPayload == null) {
@@ -240,7 +244,7 @@ internal object GitHubRepoStore {
             headers = headers,
             timeoutMs = 12_000,
         )
-        observeRateLimitHeaders(context, dirRes)
+        GitHubGitApi.observeRateLimitHeaders(context, dirRes)
 
         if (dirRes.code == 304) {
             return readCachedDeviceStore(context, prefs, token, repoFullName, accountIndex, selfDeviceId, selfFile, apiBaseUrl)
@@ -367,7 +371,7 @@ internal object GitHubRepoStore {
                 payloads[name] = cachedPayload
                 continue
             }
-            val fileRes = apiGetChecked(
+            val fileRes = GitHubGitApi.apiGetChecked(
                 context = context,
                 url = "$apiBaseUrl/repos/$repoFullName/contents/$dirPath/$name",
                 token = token,
@@ -375,7 +379,11 @@ internal object GitHubRepoStore {
             ).getOrElse { return Result.failure(it) }
             val fileJson = GitHubJson.parseObject(fileRes.body!!)
                 ?: return Result.failure(IllegalStateException("Malformed file response for $name"))
-            val wire = decodeContentUtf8(fileJson)
+            val wire = try {
+                GitHubGitApi.decodeContentUtf8(context, fileJson)
+            } catch (locked: CloudCrypto.LockedException) {
+                return Result.failure(locked)
+            }
             val strict = wire?.let { SyncWire.decode(it) }
             if (strict == null) {
                 anyCorrupted = true
@@ -461,6 +469,167 @@ internal object GitHubRepoStore {
         )
     }
 
+    /**
+     * Rewrites every sync blob in the repo (`base.ds1` + all `dev_*.ds1` in every
+     * `p_*` profile directory, plus any legacy `profile_*.ds1`) in encrypted form in
+     * one atomic commit, so an existing plaintext repo is sealed right after a
+     * passphrase is configured.
+     *
+     * Blobs already encrypted with the current passphrase are left untouched. A blob
+     * encrypted with a different passphrase aborts the whole operation with
+     * [CloudCrypto.LockedException] instead of being overwritten.
+     *
+     * @return the number of blobs rewritten (0 when everything was already sealed).
+     */
+    fun sealRepo(
+        context: Context,
+        token: String,
+        repoFullName: String,
+        apiBaseUrl: String = "https://api.github.com",
+    ): Result<Int> {
+        if (!CloudCrypto.isEnabled(context)) return Result.failure(CloudCrypto.LockedException())
+        val branch = resolveDefaultBranch(context, token, repoFullName, apiBaseUrl)
+            .getOrElse { return Result.failure(it) }
+        val headSha = GitHubGitApi.fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl)
+            .getOrElse { return Result.failure(it) }
+
+        val rootRes = GitHubAuth.apiGet("$apiBaseUrl/repos/$repoFullName/contents/", token)
+        GitHubGitApi.observeRateLimitHeaders(context, rootRes)
+        if (!rootRes.ok || rootRes.body == null) {
+            return Result.failure(
+                IllegalStateException(GitHubAuth.githubError(rootRes, "Could not list repo root (${rootRes.code})"))
+            )
+        }
+
+        val storeDirs = mutableListOf<String>()
+        val legacyFiles = mutableListOf<String>()
+        GitHubJson.parseArray(rootRes.body).orEmpty().forEach { raw ->
+            @Suppress("UNCHECKED_CAST")
+            val obj = raw as? Map<String, Any?> ?: return@forEach
+            val name = GitHubJson.str(obj, "name") ?: return@forEach
+            val type = GitHubJson.str(obj, "type") ?: return@forEach
+            if (type == "dir" && isProfileDir(name)) storeDirs += name
+            if (type == "file" && name.startsWith("profile_") && name.endsWith(".ds1")) legacyFiles += name
+        }
+
+        val paths = mutableListOf<String>()
+        for (dir in storeDirs) {
+            val dirRes = GitHubAuth.apiGet("$apiBaseUrl/repos/$repoFullName/contents/$dir", token)
+            GitHubGitApi.observeRateLimitHeaders(context, dirRes)
+            if (dirRes.code == 404) continue
+            if (!dirRes.ok || dirRes.body == null) {
+                return Result.failure(
+                    IllegalStateException(GitHubAuth.githubError(dirRes, "Could not list $dir (${dirRes.code})"))
+                )
+            }
+            parseDirFiles(dirRes.body).orEmpty().keys.sorted().forEach { paths += "$dir/$it" }
+        }
+        paths += legacyFiles
+
+        val entries = mutableListOf<Map<String, Any?>>()
+        val rotating = CloudCrypto.pendingPassphrase(context) != null
+        var rewritten = 0
+        for (path in paths) {
+            val res = GitHubAuth.apiGet("$apiBaseUrl/repos/$repoFullName/contents/$path", token)
+            GitHubGitApi.observeRateLimitHeaders(context, res)
+            if (res.code == 404) continue
+            if (!res.ok || res.body == null) {
+                return Result.failure(
+                    IllegalStateException(
+                        GitHubAuth.githubError(res, "Could not read ${path.substringAfterLast('/')} (${res.code})")
+                    )
+                )
+            }
+            val name = path.substringAfterLast('/')
+            val raw = GitHubGitApi.decodeRawUtf8(GitHubJson.parseObject(res.body))
+                ?: return Result.failure(IllegalStateException("Could not read $name content"))
+            val encrypted = raw.startsWith("DSENC1:")
+            val plain = if (encrypted) {
+                // Proves the active passphrase can read this blob; a different key aborts.
+                try {
+                    CloudCrypto.unwrap(context, raw)
+                } catch (_: CloudCrypto.LockedException) {
+                    return Result.failure(CloudCrypto.LockedException())
+                }
+            } else {
+                raw
+            }
+            // Already sealed with the active key and no rotation queued: leave it alone.
+            if (encrypted && !rotating) continue
+            entries += mapOf(
+                "path" to path,
+                "mode" to "100644",
+                "type" to "blob",
+                "content" to CloudCrypto.wrap(context, plain),
+            )
+            rewritten++
+        }
+
+        if (entries.isEmpty()) {
+            CloudCrypto.completeRotation(context)
+            CloudCrypto.markSealed(context)
+            return Result.success(0)
+        }
+
+        val commitRes = GitHubGitApi.apiGetChecked(
+            context,
+            "$apiBaseUrl/repos/$repoFullName/git/commits/$headSha",
+            token,
+            "Could not read HEAD commit",
+        ).getOrElse { return Result.failure(it) }
+        val commitJson = GitHubJson.parseObject(commitRes.body!!)
+            ?: return Result.failure(IllegalStateException("Malformed commit JSON"))
+        val headTreeSha = GitHubJson.str(GitHubJson.obj(commitJson, "tree"), "sha")
+            ?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("Missing tree SHA"))
+
+        val treeRes = SyncHttp.apiRequest(
+            url = "$apiBaseUrl/repos/$repoFullName/git/trees",
+            method = "POST",
+            jsonBody = GitHubJson.objString(listOf("base_tree" to headTreeSha, "tree" to entries)),
+            headers = GitHubAuth.authHeaders(token),
+            timeoutMs = 15_000,
+        )
+        GitHubGitApi.observeRateLimitHeaders(context, treeRes)
+        if (!treeRes.ok || treeRes.body == null) {
+            return Result.failure(
+                IllegalStateException(GitHubAuth.githubError(treeRes, "Could not build encrypted tree (${treeRes.code})"))
+            )
+        }
+        val newTreeSha = GitHubJson.str(GitHubJson.parseObject(treeRes.body), "sha")
+            ?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("Missing new tree SHA"))
+
+        val moved = GitHubGitApi.createCommitAndMoveBranch(
+            context = context,
+            token = token,
+            repoFullName = repoFullName,
+            branch = branch,
+            treeSha = newTreeSha,
+            message = "chore: encrypt cloud sync store",
+            parents = listOf(headSha),
+            apiBaseUrl = apiBaseUrl,
+            expectedHeadSha = headSha,
+        ).getOrElse { return Result.failure(it) }
+        if (moved == null) {
+            // A peer pushed in between; keep the flag set and retry on the next sync.
+            return Result.success(0)
+        }
+
+        val prefs = GitHubAuth.prefs(context)
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith("pdir_etag_") || it.startsWith("etag_") }
+            .forEach { editor.remove(it) }
+        editor.apply()
+        CloudCrypto.completeRotation(context)
+        CloudCrypto.markSealed(context)
+        return Result.success(rewritten)
+    }
+
+    private fun isProfileDir(name: String): Boolean =
+        name.length > 2 && name.startsWith("p_") && name.substring(2).all { it.isDigit() }
+
     fun putDeviceStoreFile(
         context: Context,
         token: String,
@@ -509,9 +678,10 @@ internal object GitHubRepoStore {
         commitMessage: String,
         apiBaseUrl: String,
     ): Result<String?> {
+        val stored = CloudCrypto.wrap(context, wireText)
         val fields = mutableListOf<Pair<String, Any?>>(
             "message" to commitMessage,
-            "content" to Base64Codec.encode(wireText.toByteArray(Charsets.UTF_8)),
+            "content" to Base64Codec.encode(stored.toByteArray(Charsets.UTF_8)),
         )
         if (!previousSha.isNullOrBlank()) fields.add("sha" to previousSha)
 
@@ -522,7 +692,7 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
-        observeRateLimitHeaders(context, res)
+        GitHubGitApi.observeRateLimitHeaders(context, res)
         if (!res.ok) {
             if (res.code == 404) {
                 return Result.failure(NotFoundPushException(GitHubAuth.githubError(res, "Repository not ready (404)")))
@@ -561,10 +731,10 @@ internal object GitHubRepoStore {
         val dirPath = profileDirPath(accountIndex)
         val branch = resolveDefaultBranch(context, token, repoFullName, apiBaseUrl)
             .getOrElse { return Result.failure(it) }
-        val headSha = fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl)
+        val headSha = GitHubGitApi.fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl)
             .getOrElse { return Result.failure(it) }
 
-        val commitRes = apiGetChecked(
+        val commitRes = GitHubGitApi.apiGetChecked(
             context,
             "$apiBaseUrl/repos/$repoFullName/git/commits/$headSha",
             token,
@@ -582,7 +752,13 @@ internal object GitHubRepoStore {
             return Result.success(SquashResult.SKIPPED_CONCURRENT_PUSH)
         }
 
-        val treeEntries = buildFoldTreeEntries(dirPath, accountIndex, foldedBaseWire, expectedDeltaFiles.keys, deleteLegacyProfile)
+        val treeEntries = buildFoldTreeEntries(
+            dirPath,
+            accountIndex,
+            CloudCrypto.wrap(context, foldedBaseWire),
+            expectedDeltaFiles.keys,
+            deleteLegacyProfile,
+        )
         val treeRes = SyncHttp.apiRequest(
             url = "$apiBaseUrl/repos/$repoFullName/git/trees",
             method = "POST",
@@ -590,7 +766,7 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
-        observeRateLimitHeaders(context, treeRes)
+        GitHubGitApi.observeRateLimitHeaders(context, treeRes)
         if (!treeRes.ok || treeRes.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(treeRes, "Could not update cloud tree (${treeRes.code})")))
         }
@@ -604,7 +780,7 @@ internal object GitHubRepoStore {
             .firstOrNull { GitHubJson.str(it, "path") == "$dirPath/$BASE_FILE_NAME" }
             ?.let { GitHubJson.str(it, "sha") }
 
-        val movedSha = createCommitAndMoveBranch(
+        val movedSha = GitHubGitApi.createCommitAndMoveBranch(
             context = context,
             token = token,
             repoFullName = repoFullName,
@@ -673,7 +849,7 @@ internal object GitHubRepoStore {
     ): Result<String> {
         val prefs = GitHubAuth.prefs(context)
         prefs.getString(GitHubAuth.KEY_REPO_BRANCH, null)?.takeIf { it.isNotBlank() }?.let { return Result.success(it) }
-        val res = apiGetChecked(context, "$apiBaseUrl/repos/$repoFullName", token, "Could not inspect repo branch")
+        val res = GitHubGitApi.apiGetChecked(context, "$apiBaseUrl/repos/$repoFullName", token, "Could not inspect repo branch")
             .getOrElse { return Result.failure(it) }
         val branch = GitHubJson.str(GitHubJson.parseObject(res.body!!), "default_branch")?.takeIf { it.isNotBlank() } ?: "main"
         prefs.edit().putString(GitHubAuth.KEY_REPO_BRANCH, branch).apply()
@@ -692,12 +868,12 @@ internal object GitHubRepoStore {
         apiBaseUrl: String = "https://api.github.com",
     ): Result<SquashResult> {
         val branch = resolveDefaultBranch(context, token, repoFullName, apiBaseUrl).getOrElse { return Result.failure(it) }
-        val headSha = fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl).getOrElse { return Result.failure(it) }
+        val headSha = GitHubGitApi.fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl).getOrElse { return Result.failure(it) }
         if (expectedHeadCommitSha != null && headSha != expectedHeadCommitSha) {
             return Result.success(SquashResult.SKIPPED_CONCURRENT_PUSH)
         }
 
-        val commitRes = apiGetChecked(context, "$apiBaseUrl/repos/$repoFullName/git/commits/$headSha", token, "Could not read HEAD commit")
+        val commitRes = GitHubGitApi.apiGetChecked(context, "$apiBaseUrl/repos/$repoFullName/git/commits/$headSha", token, "Could not read HEAD commit")
             .getOrElse { return Result.failure(it) }
         val commitJson = GitHubJson.parseObject(commitRes.body!!)
             ?: return Result.failure(IllegalStateException("Malformed Git commit response"))
@@ -709,7 +885,7 @@ internal object GitHubRepoStore {
             return Result.success(SquashResult.ALREADY_SINGLE_COMMIT)
         }
 
-        val movedSha = createCommitAndMoveBranch(
+        val movedSha = GitHubGitApi.createCommitAndMoveBranch(
             context = context,
             token = token,
             repoFullName = repoFullName,
@@ -733,14 +909,14 @@ internal object GitHubRepoStore {
         apiBaseUrl: String = "https://api.github.com",
     ): Result<ResetSentinel?> {
         val res = GitHubAuth.apiGet("$apiBaseUrl/repos/$repoFullName/contents/${GitHubAuth.RESET_SENTINEL_PATH}", token)
-        observeRateLimitHeaders(context, res)
+        GitHubGitApi.observeRateLimitHeaders(context, res)
         if (res.code == 404) {
             return Result.success(null)
         }
         if (!res.ok || res.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(res, "Could not check reset marker (${res.code})")))
         }
-        val raw = decodeContentUtf8(GitHubJson.parseObject(res.body)) ?: return Result.success(null)
+        val raw = GitHubGitApi.decodeContentUtf8(context, GitHubJson.parseObject(res.body)) ?: return Result.success(null)
         val sentinel = GitHubJson.parseObject(raw) ?: return Result.success(null)
         val resetAt = GitHubJson.long(sentinel, "resetAt") ?: 0L
         if (resetAt <= 0L) return Result.success(null)
@@ -761,7 +937,7 @@ internal object GitHubRepoStore {
     ): Result<String> {
         val branch = resolveDefaultBranch(context, token, repoFullName, apiBaseUrl)
             .getOrElse { return Result.failure(it) }
-        val initialHeadSha = fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl).getOrNull()
+        val initialHeadSha = GitHubGitApi.fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl).getOrNull()
 
         val sentinelJson = GitHubJson.objString(
             listOf(
@@ -788,7 +964,7 @@ internal object GitHubRepoStore {
             headers = GitHubAuth.authHeaders(token),
             timeoutMs = 15_000,
         )
-        observeRateLimitHeaders(context, treeRes)
+        GitHubGitApi.observeRateLimitHeaders(context, treeRes)
         if (!treeRes.ok || treeRes.body == null) {
             return Result.failure(IllegalStateException(GitHubAuth.githubError(treeRes, "Could not build empty cloud tree (${treeRes.code})")))
         }
@@ -796,7 +972,7 @@ internal object GitHubRepoStore {
             ?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("Missing tree SHA while resetting cloud store"))
 
-        val commitSha = createCommitAndMoveBranch(
+        val commitSha = GitHubGitApi.createCommitAndMoveBranch(
             context = context,
             token = token,
             repoFullName = repoFullName,
@@ -823,30 +999,6 @@ internal object GitHubRepoStore {
         }
     }
 
-    private fun apiGetChecked(
-        context: Context,
-        url: String,
-        token: String,
-        fallbackError: String,
-    ): Result<HttpResult> {
-        val res = GitHubAuth.apiGet(url, token)
-        observeRateLimitHeaders(context, res)
-        if (!res.ok || res.body == null) {
-            return Result.failure(IllegalStateException(GitHubAuth.githubError(res, "$fallbackError (${res.code})")))
-        }
-        return Result.success(res)
-    }
-
-    private fun decodeContentUtf8(json: Map<String, Any?>?): String? {
-        val b64 = GitHubJson.str(json, "content").orEmpty()
-        if (b64.isBlank()) return null
-        return try {
-            Base64Codec.decode(b64).toString(Charsets.UTF_8)
-        } catch (_: IllegalArgumentException) {
-            null
-        }
-    }
-
     private fun pruneAccountFileCache(
         editor: SharedPreferences.Editor,
         prefs: SharedPreferences,
@@ -859,85 +1011,6 @@ internal object GitHubRepoStore {
             if (k.startsWith(shaPrefix) && k.removePrefix(shaPrefix) !in keepFiles) editor.remove(k)
             if (k.startsWith(wirePrefix) && k.removePrefix(wirePrefix) !in keepFiles) editor.remove(k)
         }
-    }
-
-    private fun fetchBranchHeadSha(
-        context: Context,
-        token: String,
-        repoFullName: String,
-        branch: String,
-        apiBaseUrl: String,
-    ): Result<String> {
-        val res = apiGetChecked(
-            context,
-            "$apiBaseUrl/repos/$repoFullName/git/ref/heads/$branch",
-            token,
-            "Could not read branch ref",
-        ).getOrElse { return Result.failure(it) }
-        val headSha = GitHubJson.str(GitHubJson.obj(GitHubJson.parseObject(res.body!!), "object"), "sha")
-            ?.takeIf { it.isNotBlank() }
-            ?: return Result.failure(IllegalStateException("Missing commit SHA on $branch"))
-        return Result.success(headSha)
-    }
-
-    private fun createCommitAndMoveBranch(
-        context: Context,
-        token: String,
-        repoFullName: String,
-        branch: String,
-        treeSha: String,
-        message: String,
-        parents: List<String>,
-        apiBaseUrl: String,
-        expectedHeadSha: String?,
-    ): Result<String?> {
-        val commitBody = GitHubJson.objString(
-            listOf(
-                "message" to message,
-                "tree" to treeSha,
-                "parents" to parents,
-            )
-        )
-        val commitRes = SyncHttp.apiRequest(
-            url = "$apiBaseUrl/repos/$repoFullName/git/commits",
-            method = "POST",
-            jsonBody = commitBody,
-            headers = GitHubAuth.authHeaders(token),
-            timeoutMs = 15_000,
-        )
-        observeRateLimitHeaders(context, commitRes)
-        if (!commitRes.ok || commitRes.body == null) {
-            return Result.failure(IllegalStateException(GitHubAuth.githubError(commitRes, "Could not create commit (${commitRes.code})")))
-        }
-        val newCommitSha = GitHubJson.str(GitHubJson.parseObject(commitRes.body), "sha")
-            ?.takeIf { it.isNotBlank() }
-            ?: return Result.failure(IllegalStateException("Missing new commit SHA from GitHub"))
-
-        // Re-verify HEAD right before force-updating the branch so a simultaneous peer upload isn't discarded.
-        if (expectedHeadSha != null) {
-            val latestHead = fetchBranchHeadSha(context, token, repoFullName, branch, apiBaseUrl)
-                .getOrElse { return Result.failure(it) }
-            if (latestHead != expectedHeadSha) return Result.success(null)
-        }
-
-        val patchRes = SyncHttp.apiRequest(
-            url = "$apiBaseUrl/repos/$repoFullName/git/refs/heads/$branch",
-            method = "PATCH",
-            jsonBody = GitHubJson.objString(
-                listOf(
-                    "sha" to newCommitSha,
-                    "force" to true,
-                )
-            ),
-            headers = GitHubAuth.authHeaders(token),
-            timeoutMs = 15_000,
-        )
-        observeRateLimitHeaders(context, patchRes)
-        if (!patchRes.ok) {
-            return Result.failure(IllegalStateException(GitHubAuth.githubError(patchRes, "Could not move branch $branch (${patchRes.code})")))
-        }
-        GitHubAuth.prefs(context).edit().putString(GitHubAuth.KEY_LAST_COMMIT_SHA, newCommitSha).apply()
-        return Result.success(newCommitSha)
     }
 
     fun clearCache(context: Context, accountIndex: Int) {
@@ -979,37 +1052,6 @@ internal object GitHubRepoStore {
             if (prefixes.any { k.startsWith(it) }) editor.remove(k)
         }
         editor.apply()
-    }
-
-    internal fun computeRateLimitCooldownUntilMs(res: HttpResult, nowMs: Long): Long? {
-        if (res.code == 403 || res.code == 429) {
-            val delayMs = if (res.retryAfterMs > 0L) res.retryAfterMs else 60_000L
-            return nowMs + delayMs
-        }
-        if (res.rateLimitRemaining in 0..25) {
-            val resetWait = (res.rateLimitResetMs - nowMs).coerceIn(30_000L, 3_600_000L)
-            return nowMs + if (res.rateLimitResetMs > nowMs) resetWait else 120_000L
-        }
-        if (res.pollIntervalMs > 0L) {
-            return nowMs + res.pollIntervalMs.coerceAtMost(300_000L)
-        }
-        return null
-    }
-
-    private fun observeRateLimitHeaders(context: Context, res: HttpResult) {
-        if (res.code == 0 || res.isLocalThrottle) return
-        val now = SyncClock.nowUtcMs()
-        val cooldownUntil = computeRateLimitCooldownUntilMs(res, now)
-        val store = GitHubAuth.prefs(context)
-        if (cooldownUntil != null) {
-            val prev = store.getLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, 0L)
-            val next = maxOf(prev, cooldownUntil)
-            store.edit().putLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, next).apply()
-        } else if (res.code in 200..299 || res.code == 304 || res.code == 404) {
-            if (store.getLong(GitHubAuth.KEY_RATE_LIMIT_UNTIL, 0L) != 0L) {
-                store.edit().remove(GitHubAuth.KEY_RATE_LIMIT_UNTIL).apply()
-            }
-        }
     }
 
     private fun fallbackBackupPayload(

@@ -139,7 +139,7 @@ class SyncClockTest {
         assertEquals(4, decoded.hlcLogical)
 
         val nextHlc = base.copy(hlcTime = 1_796_288_999_000L, hlcLogical = 9)
-        assertEquals(GitHubSync.contentDigest(base), GitHubSync.contentDigest(nextHlc))
+        assertEquals(CloudPayload.contentDigest(base), CloudPayload.contentDigest(nextHlc))
     }
 
     @Test
@@ -197,7 +197,7 @@ class SyncClockTest {
         )
         val remoteAfterGc = SyncPayload(history = emptyList())
 
-        val guardedRemote = GitHubSync.injectZombieRelicTombstones(
+        val guardedRemote = CloudPayload.injectZombieRelicTombstones(
             local = local,
             remote = remoteAfterGc,
             knownHistoryIds = setOf(10, 20),

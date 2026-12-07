@@ -12,15 +12,13 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Entry point used by the plugin's settings item. Tries the full-screen
- * Compose UI first and falls back to the classic view hierarchy if Compose
- * cannot be loaded or fails on the first composition. A plugin cannot assume
- * the host app ships the exact Compose build it was compiled against, so the
- * fallback is intentional rather than an error path.
+ * Entry point used by the plugin's settings item.
  *
- * When the fallback happens it shows a diagnostic dialog first: most devices
- * installing a plugin this way have no adb attached, so the exception is the
- * only way to find out what the host app rejected.
+ * Compose is the only screen. A plugin cannot assume the host app ships the
+ * exact Compose build it was compiled against, so a failure surfaces a
+ * diagnostic dialog instead of silently disappearing: most devices installing
+ * a plugin this way have no adb attached, and the exception is the only way to
+ * find out what the host app rejected.
  */
 class SyncSettingsDialog(private val activity: Activity) {
 
@@ -30,7 +28,7 @@ class SyncSettingsDialog(private val activity: Activity) {
         try {
             ComposeSyncScreen(activity).show()
         } catch (t: Throwable) {
-            Log.e(TAG, "Compose screen unavailable, using classic views", t)
+            Log.e(TAG, "Compose screen unavailable", t)
             showDiagnostic(t)
         }
     }
@@ -47,18 +45,14 @@ class SyncSettingsDialog(private val activity: Activity) {
             val scroll = ScrollView(activity).apply { addView(body) }
 
             AlertDialog.Builder(activity)
-                .setTitle("DeviceSync Compose failed")
+                .setTitle("DeviceSync could not open")
                 .setView(scroll)
-                .setPositiveButton("Copy details") { _, _ ->
-                    copy(describe(error))
-                    openClassic()
-                }
-                .setNegativeButton("Use classic screen") { _, _ -> openClassic() }
+                .setPositiveButton("Copy details") { _, _ -> copy(describe(error)) }
+                .setNegativeButton("Close", null)
                 .setCancelable(false)
                 .show()
         } catch (t: Throwable) {
             Log.e(TAG, "Could not show the diagnostic dialog", t)
-            openClassic()
         }
     }
 
@@ -69,14 +63,6 @@ class SyncSettingsDialog(private val activity: Activity) {
         append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL).append('\n')
         append('\n')
         append(Log.getStackTraceString(error))
-    }
-
-    private fun openClassic() {
-        try {
-            ClassicSyncScreen(activity).show()
-        } catch (t: Throwable) {
-            Log.e(TAG, "Could not open the sync screen", t)
-        }
     }
 
     private fun copy(text: String) {

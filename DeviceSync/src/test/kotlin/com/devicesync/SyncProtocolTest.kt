@@ -214,7 +214,7 @@ class SyncProtocolTest {
         )
         assertEquals(4980, healthy.rateLimitRemaining)
         assertEquals(0L, healthy.pollIntervalMs)
-        assertNull(GitHubRepoStore.computeRateLimitCooldownUntilMs(healthy, nowMs))
+        assertNull(GitHubGitApi.computeRateLimitCooldownUntilMs(healthy, nowMs))
 
         val pollHint = SyncHttp.buildHttpResult(
             code = 304,
@@ -228,7 +228,7 @@ class SyncProtocolTest {
             nowMs = nowMs,
         )
         assertEquals(60_000L, pollHint.pollIntervalMs)
-        assertEquals(nowMs + 60_000L, GitHubRepoStore.computeRateLimitCooldownUntilMs(pollHint, nowMs))
+        assertEquals(nowMs + 60_000L, GitHubGitApi.computeRateLimitCooldownUntilMs(pollHint, nowMs))
 
         val lowRemaining = SyncHttp.buildHttpResult(
             code = 200,
@@ -241,7 +241,7 @@ class SyncProtocolTest {
             oauthScopes = null,
             nowMs = nowMs,
         )
-        assertEquals(nowMs + 900_000L, GitHubRepoStore.computeRateLimitCooldownUntilMs(lowRemaining, nowMs))
+        assertEquals(nowMs + 900_000L, GitHubGitApi.computeRateLimitCooldownUntilMs(lowRemaining, nowMs))
 
         val throttled = SyncHttp.buildHttpResult(
             code = 429,
@@ -255,7 +255,7 @@ class SyncProtocolTest {
             nowMs = nowMs,
         )
         assertEquals(45_000L, throttled.retryAfterMs)
-        assertEquals(nowMs + 45_000L, GitHubRepoStore.computeRateLimitCooldownUntilMs(throttled, nowMs))
+        assertEquals(nowMs + 45_000L, GitHubGitApi.computeRateLimitCooldownUntilMs(throttled, nowMs))
     }
 
     @Test

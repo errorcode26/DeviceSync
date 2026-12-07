@@ -66,12 +66,23 @@ internal object GitHubAuth {
         val auto = store.getBoolean(KEY_AUTO_SYNC, true)
         val autoPlugins = store.getBoolean(KEY_AUTO_SYNC_PLUGINS, true)
         val squashEvery = store.getInt(KEY_SQUASH_EVERY, DEFAULT_SQUASH_EVERY)
-        store.edit()
+        // Keep the upload passphrase: it is the only key to an encrypted repo, and
+        // signing out must not make that repo unreadable on this device. A queued
+        // rotation and its seal flag survive too, so the change still applies later.
+        val passphrase = store.getString(CloudCrypto.KEY_PASSPHRASE, null)
+        val salt = store.getString(CloudCrypto.KEY_SALT, null)
+        val rotation = store.getString(CloudCrypto.KEY_PASSPHRASE_NEXT, null)
+        val sealPending = store.getBoolean(CloudCrypto.KEY_SEAL_PENDING, false)
+        val editor = store.edit()
             .clear()
             .putBoolean(KEY_AUTO_SYNC, auto)
             .putBoolean(KEY_AUTO_SYNC_PLUGINS, autoPlugins)
             .putInt(KEY_SQUASH_EVERY, squashEvery)
-            .apply()
+        if (passphrase != null) editor.putString(CloudCrypto.KEY_PASSPHRASE, passphrase)
+        if (salt != null) editor.putString(CloudCrypto.KEY_SALT, salt)
+        if (rotation != null) editor.putString(CloudCrypto.KEY_PASSPHRASE_NEXT, rotation)
+        if (sealPending) editor.putBoolean(CloudCrypto.KEY_SEAL_PENDING, true)
+        editor.apply()
     }
 
     fun startDeviceFlow(

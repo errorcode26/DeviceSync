@@ -25,64 +25,6 @@ internal enum class WifiStep {
     CONNECTED,
 }
 
-internal data class LocalSummary(
-    val deviceName: String,
-    val accountName: String,
-    val accountIndex: Int,
-    val inventory: DeviceInventory,
-)
-
-internal data class UiState(
-    val tab: MainTab = MainTab.CLOUD,
-    val wifiStep: WifiStep = WifiStep.HOME,
-    val localSummary: LocalSummary? = null,
-    val busy: Boolean = false,
-    val busyText: String = "",
-    val code: String = "",
-    val manualAddress: String = "",
-    val showAddress: Boolean = false,
-    val scanning: Boolean = false,
-    val discovered: List<LanDiscovery.HostInfo> = emptyList(),
-    val selectedHost: LanDiscovery.HostInfo? = null,
-    val error: String? = null,
-    val preview: SyncPreview? = null,
-    val previewLoading: Boolean = false,
-    val scope: SyncScope = SyncScope.ALL,
-    val syncing: Boolean = false,
-    val progress: Float = 0f,
-    val progressText: String = "",
-    val result: SyncResult? = null,
-    val hostCode: String? = null,
-    val hostAddress: String? = null,
-    val hostPort: Int = 0,
-    val codeRemainingSeconds: Int = 0,
-    val codeExpired: Boolean = false,
-    val peerName: String? = null,
-    val connected: Boolean = false,
-    val cloudAccount: GitHubSync.AccountState? = null,
-    val deviceFlow: GitHubSync.DeviceFlowSession? = null,
-    val cloudStartingAuth: Boolean = false,
-    val showPatInput: Boolean = false,
-    val patInput: String = "",
-    val tokenDropUrl: String? = null,
-    val tokenDropNote: String? = null,
-    val cloudPreview: SyncPreview? = null,
-    val cloudPreviewLoading: Boolean = false,
-    val cloudSyncing: Boolean = false,
-    val cloudProgress: Float = 0f,
-    val cloudProgressText: String = "",
-    val cloudResult: SyncResult? = null,
-    val cloudError: String? = null,
-    val localProfiles: List<GitHubSync.ProfileSyncInfo> = emptyList(),
-    val selfDeviceId: String = "",
-    val deviceLabelInput: String = "",
-    val showDeviceRename: Boolean = false,
-    val cloudMaintenanceBusy: Boolean = false,
-    val cloudNotice: String? = null,
-) {
-    val anySyncing: Boolean get() = syncing || cloudSyncing || cloudMaintenanceBusy
-}
-
 /**
  * Owns all Compose UI state and background operations for Cloud, Wi-Fi, and Guide tabs.
  */
@@ -112,6 +54,8 @@ internal class SyncUiController(
             localProfiles = profiles,
             selfDeviceId = devId,
             deviceLabelInput = customLabel,
+            hasSyncPassphrase = CloudCrypto.isEnabled(activity),
+            syncSealPending = CloudCrypto.isSealPending(activity),
         )
         refreshLocalSummary()
         if (account.signedIn) {
@@ -759,6 +703,44 @@ internal class SyncUiController(
         state.value = state.value.copy(cloudAccount = GitHubSync.accountState(activity))
     }
 
+    // ------------------------------------------------------------- encryption
+
+    fun setSyncPassphraseInput(value: String) {
+        state.value = state.value.copy(syncPassphraseInput = value)
+    }
+
+    fun saveSyncPassphrase() {
+        val value = state.value.syncPassphraseInput.trim()
+        if (value.length < 8) {
+            state.value = state.value.copy(cloudError = "Use at least 8 characters for the sync passphrase.")
+            return
+        }
+        val rotating = CloudCrypto.isEnabled(activity)
+        CloudCrypto.setPassphrase(activity, value)
+        state.value = state.value.copy(
+            hasSyncPassphrase = true,
+            syncSealPending = CloudCrypto.isSealPending(activity),
+            syncPassphraseInput = "",
+            cloudError = null,
+            cloudNotice = if (rotating) {
+                "Passphrase change queued. The next sync re-encrypts the repo with it."
+            } else {
+                "Encryption on. The next sync encrypts everything already uploaded; every device needs this passphrase."
+            },
+        )
+    }
+
+    fun clearSyncPassphrase() {
+        CloudCrypto.setPassphrase(activity, "")
+        state.value = state.value.copy(
+            hasSyncPassphrase = false,
+            syncSealPending = false,
+            syncPassphraseInput = "",
+            cloudError = null,
+            cloudNotice = "Encryption off. Data already uploaded stays encrypted — re-enter the passphrase to sync again.",
+        )
+    }
+
     fun cleanCommitHistoryNow() {
         val current = state.value
         if (current.anySyncing) return
@@ -883,6 +865,7 @@ internal class SyncUiController(
                 if (closed) return@post
                 state.value = state.value.copy(
                     cloudSyncing = false,
+                    syncSealPending = CloudCrypto.isSealPending(activity),
                     cloudProgress = 1f,
                     cloudProgressText = "",
                     cloudResult = result,

@@ -60,8 +60,8 @@ class SyncCloudTest {
         val b = SyncPayload(device = "LivingRoomTV", historyCount = 1, bookmarkCount = 0)
         val c = SyncPayload(device = "LivingRoomTV", historyCount = 2, bookmarkCount = 0)
 
-        assertEquals(GitHubSync.contentDigest(a), GitHubSync.contentDigest(b))
-        assertNotEquals(GitHubSync.contentDigest(a), GitHubSync.contentDigest(c))
+        assertEquals(CloudPayload.contentDigest(a), CloudPayload.contentDigest(b))
+        assertNotEquals(CloudPayload.contentDigest(a), CloudPayload.contentDigest(c))
     }
 
     @Test
@@ -160,13 +160,13 @@ class SyncCloudTest {
         )
 
         val autoSyncScope = SyncScope(plugins = false, history = true, bookmarks = true)
-        val outgoing = GitHubSync.buildOutgoingPayload(mergedLocal, remote, autoSyncScope)
+        val outgoing = CloudPayload.buildOutgoingPayload(mergedLocal, remote, autoSyncScope)
 
         assertEquals(listOf(remotePlugin), outgoing.plugins)
         assertEquals(listOf("https://example.invalid/repo.json"), outgoing.repos)
         assertFalse(outgoing.isNewDevice)
         // Content digest matches remote, so background pull does NOT push a redundant overwrite.
-        assertEquals(GitHubSync.contentDigest(remote), GitHubSync.contentDigest(outgoing))
+        assertEquals(CloudPayload.contentDigest(remote), CloudPayload.contentDigest(outgoing))
     }
 
     @Test
@@ -225,7 +225,7 @@ class SyncCloudTest {
             repos = listOf("https://example.invalid/repo.json"),
         )
 
-        val outgoing = GitHubSync.buildOutgoingPayload(
+        val outgoing = CloudPayload.buildOutgoingPayload(
             localPluginsOnly,
             remote,
             SyncScope(plugins = true, history = false, bookmarks = false),
@@ -273,7 +273,7 @@ class SyncCloudTest {
             episodeProgress = emptyList(),
         )
 
-        val outgoing = GitHubSync.buildOutgoingPayload(
+        val outgoing = CloudPayload.buildOutgoingPayload(
             local,
             remote,
             SyncScope(plugins = true, history = false, bookmarks = false),
@@ -418,12 +418,12 @@ class SyncCloudTest {
 
         // Updating only lastSeenAt for an already-registered device produces identical contentDigest (no extra PUTs).
         val updatedTs = merged.withMergedDevice(tv.copy(lastSeenAt = now + 120_000L), now = now + 120_000L)
-        assertEquals(GitHubSync.contentDigest(merged), GitHubSync.contentDigest(updatedTs))
+        assertEquals(CloudPayload.contentDigest(merged), CloudPayload.contentDigest(updatedTs))
 
         // Adding a new 3rd device changes contentDigest so it registers once cleanly.
         val third = DeviceRecord("dev-c", "FireTV", 0, "Main", now + 120_000L)
         val withThird = merged.withMergedDevice(third, now = now + 120_000L)
-        assertNotEquals(GitHubSync.contentDigest(merged), GitHubSync.contentDigest(withThird))
+        assertNotEquals(CloudPayload.contentDigest(merged), CloudPayload.contentDigest(withThird))
     }
 
     @Test
@@ -592,12 +592,12 @@ class SyncCloudTest {
             repoUpdatedAt = emptyMap(),
         )
 
-        val partialOut = GitHubSync.buildOutgoingPayload(mergedLocal, remotePayload, SyncScope(plugins = false, history = true, bookmarks = true))
+        val partialOut = CloudPayload.buildOutgoingPayload(mergedLocal, remotePayload, SyncScope(plugins = false, history = true, bookmarks = true))
         assertEquals(listOf(remoteTomb), partialOut.pluginTombstones)
         assertEquals(listOf(remoteRepoTomb), partialOut.repoTombstones)
         assertEquals(4_000L, partialOut.repoUpdatedAt["https://example.test/remote/repo.json"])
 
-        val fullOut = GitHubSync.buildOutgoingPayload(mergedLocal, remotePayload, SyncScope.ALL)
+        val fullOut = CloudPayload.buildOutgoingPayload(mergedLocal, remotePayload, SyncScope.ALL)
         assertTrue(fullOut.pluginTombstones.isEmpty())
         assertTrue(fullOut.repoTombstones.isEmpty())
         // Wait: un-tombstoned remote repo IS preserved when local couldn't finish adding it!
@@ -623,7 +623,7 @@ class SyncCloudTest {
             repoTombstones = listOf(KeyTombstone("https://example.test/deleted/repo.json", 8_000L)),
         )
 
-        val out = GitHubSync.buildOutgoingPayload(mergedLocalWithDeletes, remotePayload, SyncScope.ALL)
+        val out = CloudPayload.buildOutgoingPayload(mergedLocalWithDeletes, remotePayload, SyncScope.ALL)
         assertEquals(listOf("FailedDownloadExt"), out.plugins.map { it.internalName })
         assertEquals(listOf("https://example.test/deferred/repo.json"), out.repos)
     }
@@ -671,7 +671,7 @@ class SyncCloudTest {
         val decoded = SyncWire.decode(postWire)
         assertNotNull(decoded)
         assertEquals(1733212345678L, decoded!!.dbEpoch)
-        assertNotEquals(GitHubSync.contentDigest(preReset), GitHubSync.contentDigest(postReset))
+        assertNotEquals(CloudPayload.contentDigest(preReset), CloudPayload.contentDigest(postReset))
     }
 
     @Test

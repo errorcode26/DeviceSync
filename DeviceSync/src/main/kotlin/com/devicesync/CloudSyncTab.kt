@@ -509,6 +509,10 @@ private fun CloudDevicesAndOptions(
 
         OptionsDivider()
 
+        EncryptionSection(state = state, controller = controller)
+
+        OptionsDivider()
+
         if (confirmResetDb) {
             ResetCloudConfirmCard(
                 enabled = !state.anySyncing,
@@ -540,6 +544,63 @@ private fun CloudDevicesAndOptions(
                 enabled = !state.anySyncing,
             ) { onResetPromptChange(true) }
         }
+    }
+}
+
+@Composable
+private fun EncryptionSection(
+    state: UiState,
+    controller: SyncUiController,
+) {
+    Label("ENCRYPTION", 11.sp, MUTED, FontWeight.SemiBold)
+    Spacer(Modifier.height(4.dp))
+    Label(
+        when {
+            !state.hasSyncPassphrase -> "Uploads are plain text inside your private repo."
+            state.syncSealPending -> "Encryption on — the next sync seals the whole repo (AES-256-GCM)."
+            else -> "Whole repo is encrypted (AES-256-GCM)."
+        },
+        13.sp,
+        if (state.hasSyncPassphrase) OK else MUTED,
+    )
+    Spacer(Modifier.height(4.dp))
+    Label(
+        "Use the same passphrase on every device. It never leaves the device, and losing it makes the uploaded data unreadable.",
+        12.sp,
+        MUTED,
+    )
+    Spacer(Modifier.height(8.dp))
+    TextInputField(
+        value = state.syncPassphraseInput,
+        placeholder = if (state.hasSyncPassphrase) "Change passphrase" else "Sync passphrase",
+        keyboardType = KeyboardType.Password,
+        onValueChange = controller::setSyncPassphraseInput,
+        onDone = controller::saveSyncPassphrase,
+        password = true,
+    )
+    Spacer(Modifier.height(8.dp))
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp)) {
+        TextAction(
+            text = "Save passphrase",
+            color = ACCENT,
+            enabled = !state.anySyncing && state.syncPassphraseInput.trim().length >= 8,
+        ) { controller.saveSyncPassphrase() }
+        if (state.hasSyncPassphrase) {
+            Spacer(Modifier.width(12.dp))
+            TextAction(
+                text = "Turn off encryption",
+                color = DANGER_TEXT,
+                enabled = !state.anySyncing,
+            ) { controller.clearSyncPassphrase() }
+        }
+    }
+    if (state.hasSyncPassphrase) {
+        Spacer(Modifier.height(6.dp))
+        Label(
+            "Turning it off does not decrypt what is already uploaded — the repo stays unreadable until the passphrase is entered again.",
+            11.sp,
+            MUTED,
+        )
     }
 }
 

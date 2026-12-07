@@ -23,8 +23,6 @@ data class HlcTimestamp(
         if (physicalMs != other.physicalMs) physicalMs.compareTo(other.physicalMs)
         else logical.compareTo(other.logical)
 
-    fun wireValue(): String = "$physicalMs:$logical"
-
     companion object {
         fun parse(raw: String?): HlcTimestamp? {
             if (raw.isNullOrBlank()) return null
@@ -127,9 +125,6 @@ class MonotonicHybridClock(
         if (!isCalibrated()) return 0L
         return nowUtcMs() - wallMsProvider()
     }
-
-    @Synchronized
-    fun currentHlc(): HlcTimestamp = HlcTimestamp(hlcL, hlcC)
 
     @Synchronized
     fun tick(prefs: SharedPreferences? = null): HlcTimestamp {
@@ -265,17 +260,6 @@ class MonotonicHybridClock(
         }
     }
 
-    @Synchronized
-    fun clearCalibrationForTest() {
-        anchorRefUtcMs = 0L
-        anchorMonoMs = 0L
-        anchorRttMs = Long.MAX_VALUE
-        persistedFloorUtcMs = 0L
-        hlcL = 0L
-        hlcC = 0
-        lastEmergencyDiagMs = 0L
-    }
-
     fun noteEmergencyProbeAttempt() {
         lastEmergencyDiagMs = monotonicMsProvider()
     }
@@ -310,7 +294,6 @@ object SyncClock {
     const val ANCHOR_REFRESH_AGE_MS = 5 * 60_000L
     const val ANCHOR_MAX_VALID_AGE_MS = 12 * 60 * 60_000L
     const val WALL_SKEW_THRESHOLD_MS = 5_000L
-    const val SEVERE_SKEW_WARNING_MS = 60_000L
     const val MAX_FUTURE_DRIFT_MS = 120_000L
     const val ZOMBIE_OFFLINE_THRESHOLD_MS = 175L * 24 * 60 * 60 * 1000 // < 180d tombstone GC TTL
 
@@ -354,9 +337,6 @@ object SyncClock {
         recvMonoMs: Long,
         prefs: SharedPreferences? = null,
     ): Boolean = instance.updateFromHttpResponse(host, dateHeader, ageHeader, sendMonoMs, recvMonoMs, prefs)
-
-    fun clampTimestamp(ts: Long, ceilingMs: Long?): Long =
-        if (ceilingMs != null && ts > ceilingMs) ceilingMs else ts
 
     /**
      * Parses RFC 7231 / RFC 1123 IMF-fixdate headers (`"Thu, 03 Dec 2026 09:00:00 GMT"`)

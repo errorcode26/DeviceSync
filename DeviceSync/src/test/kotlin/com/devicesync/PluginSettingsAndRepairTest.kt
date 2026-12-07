@@ -141,12 +141,12 @@ class PluginSettingsAndRepairTest {
             PluginSettingRecord("ds/pluginA_key", "S", "\"v1\"", 0L),
             PluginSettingRecord("sp/p_prefs/flag", "B", "1", 0L),
         )
-        SyncEngine.reconcilePluginSettings(ledger, now = t1, explicitSettings = initial)
+        SyncReconciler.reconcilePluginSettings(ledger, now = t1, explicitSettings = initial)
         assertEquals(1L, ledger.pluginSettingTimes()["ds/pluginA_key"])
         assertEquals(1L, ledger.pluginSettingTimes()["sp/p_prefs/flag"])
 
         // Unchanged run preserves baseline `1L`.
-        SyncEngine.reconcilePluginSettings(ledger, now = t2, explicitSettings = initial)
+        SyncReconciler.reconcilePluginSettings(ledger, now = t2, explicitSettings = initial)
         assertEquals(1L, ledger.pluginSettingTimes()["ds/pluginA_key"])
 
         // Editing `ds/pluginA_key` bumps its timestamp to `tEdit` while untouched `sp/p_prefs/flag` stays `1L`.
@@ -154,13 +154,13 @@ class PluginSettingsAndRepairTest {
             PluginSettingRecord("ds/pluginA_key", "S", "\"v2\"", 0L),
             PluginSettingRecord("sp/p_prefs/flag", "B", "1", 0L),
         )
-        SyncEngine.reconcilePluginSettings(ledger, now = tEdit, explicitSettings = edited)
+        SyncReconciler.reconcilePluginSettings(ledger, now = tEdit, explicitSettings = edited)
         assertEquals(tEdit, ledger.pluginSettingTimes()["ds/pluginA_key"])
         assertEquals(1L, ledger.pluginSettingTimes()["sp/p_prefs/flag"])
 
         // Clearing `sp/p_prefs/flag` emits a deletion tombstone.
         val cleared = listOf(PluginSettingRecord("ds/pluginA_key", "S", "\"v2\"", 0L))
-        SyncEngine.reconcilePluginSettings(ledger, now = tClear, explicitSettings = cleared)
+        SyncReconciler.reconcilePluginSettings(ledger, now = tClear, explicitSettings = cleared)
         assertEquals(listOf(KeyTombstone("sp/p_prefs/flag", tClear)), ledger.pluginSettingTombstones())
 
         // MergePlanner applies remote newer writes & deletes, and partial scope preserves unchecked remote settings.
@@ -179,7 +179,7 @@ class PluginSettingsAndRepairTest {
         val plan = MergePlanner.plan(local, remote)
         assertEquals(listOf(PluginSettingRecord("ds/pluginA_key", "S", "\"v3\"", now - 1_000L)), plan.pluginSettingsToWrite)
 
-        val partialPreserved = GitHubSync.buildOutgoingPayload(
+        val partialPreserved = CloudPayload.buildOutgoingPayload(
             mergedLocal = local,
             remotePayload = remote,
             scope = SyncScope(plugins = false, history = true, bookmarks = true, pluginSettings = false),

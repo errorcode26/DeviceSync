@@ -659,7 +659,7 @@ class SyncMergeTest {
         // Show 10 was synced from a phone whose clock was ahead (t=9000), while TV clock is at 5000.
         // Removing Show 10 on TV must stamp >= 9000 so phone doesn't push it back;
         // meanwhile Show 20 was deleted at 3000 and re-watched at 6000, so its dead tombstone is cleaned up.
-        SyncEngine.reconcileCollection(
+        SyncReconciler.reconcileCollection(
             now = 5_000L,
             currentIds = setOf(20),
             currentTimes = mapOf(20 to 6_000L),
@@ -805,7 +805,7 @@ class SyncMergeTest {
         val removedTombs = mutableListOf<String>()
 
         // Startup race: null disk scan must do nothing (no baseline marked, no fake tombstones!).
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 5_000L,
             baselineInitialized = initialized,
             markBaseline = { initialized = true },
@@ -820,7 +820,7 @@ class SyncMergeTest {
         assertTrue(addedTombs.isEmpty())
 
         // First upgrade scan: seeds existing file timestamps without slapping `now` onto them.
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 5_000L,
             baselineInitialized = initialized,
             markBaseline = { initialized = true },
@@ -836,7 +836,7 @@ class SyncMergeTest {
         assertTrue(addedTombs.isEmpty())
 
         // User uninstalls OldExt -> OldExt gets a tombstone at `now` and drops from live times.
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 9_000L,
             baselineInitialized = initialized,
             markBaseline = { },
@@ -854,7 +854,7 @@ class SyncMergeTest {
         assertEquals(listOf(KeyTombstone("OldExt", 9_000L)), addedTombs)
 
         // Later user reinstalls OldExt -> gets timestamp >= now and wipes old tombstone.
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 15_000L,
             baselineInitialized = initialized,
             markBaseline = { },
@@ -895,7 +895,7 @@ class SyncMergeTest {
         var times = mapOf("https://example.test/repo/" to 2_000L)
         val addedTombs = mutableListOf<KeyTombstone>()
         val removedTombs = mutableListOf<String>()
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 9_000L,
             baselineInitialized = true,
             markBaseline = { },
@@ -911,7 +911,7 @@ class SyncMergeTest {
         assertTrue(addedTombs.isEmpty())
 
         // Re-adding canonically newer repo clears older differently-formatted tombstone.
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 12_000L,
             baselineInitialized = true,
             markBaseline = { },
@@ -936,7 +936,7 @@ class SyncMergeTest {
         var times = mapOf(repoUrl to 2_000L)
         val tombstones = mutableListOf<KeyTombstone>()
 
-        SyncEngine.reconcileStringCollection(
+        SyncReconciler.reconcileStringCollection(
             now = 9_000L,
             baselineInitialized = true,
             markBaseline = { },
@@ -959,7 +959,7 @@ class SyncMergeTest {
             repos = listOf("https://example.test/repo.json/"),
             repoUpdatedAt = mapOf("https://example.test/repo.json/" to 2_000L),
         )
-        val outgoing = GitHubSync.buildOutgoingPayload(mergedLocal, staleRemote, SyncScope.ALL)
+        val outgoing = CloudPayload.buildOutgoingPayload(mergedLocal, staleRemote, SyncScope.ALL)
         assertTrue(outgoing.repos.isEmpty())
         assertEquals(tombstones, outgoing.repoTombstones)
 

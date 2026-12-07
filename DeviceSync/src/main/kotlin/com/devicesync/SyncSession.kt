@@ -92,9 +92,6 @@ object SyncSession {
     val deviceName: String
         get() = customDeviceName?.trim()?.takeIf { it.isNotBlank() } ?: modelName
 
-    val isHosting: Boolean
-        get() = role == Role.HOST && server?.isRunning == true
-
     val hostPort: Int
         get() = server?.port ?: 0
 
@@ -110,9 +107,6 @@ object SyncSession {
             if (expiresAt <= 0L) return 0
             return ((expiresAt - System.currentTimeMillis()).coerceAtLeast(0L) / 1000L).toInt()
         }
-
-    val tokenExpired: Boolean
-        get() = tokenExpiresAt > 0L && System.currentTimeMillis() > tokenExpiresAt
 
     /** Starts hosting and returns the 6-digit code, or null when the port is unavailable. */
     fun host(): String? {
@@ -285,17 +279,6 @@ object SyncSession {
         )
         val text = result.body ?: return null
         return SyncWire.decode(text)
-    }
-
-    /** Asks the host what it currently has, for the pre-sync summary. */
-    fun fetchPeerInventory(): DeviceInventory? {
-        val payload = fetchPeerManifest() ?: return null
-        return DeviceInventory(
-            history = payload.historyCount,
-            bookmarks = payload.bookmarkCount,
-            plugins = payload.plugins.size,
-            watched = payload.watchedCount,
-        )
     }
 
     /** Runs the whole transfer on a background thread and reports back on the UI thread. */

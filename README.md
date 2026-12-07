@@ -21,6 +21,20 @@
 
 ---
 
+## Project Layout
+
+The sync logic is split by responsibility so no single file owns more than one concern:
+
+| Area | Files |
+| :--- | :--- |
+| Wire model & merge | `SyncModels.kt`, `SyncPayload.kt`, `SyncResult.kt`, `MergePlanner.kt` (plan/fold/delta), `MergeDomain.kt` (per-type planners), `CloudPayload.kt` (outgoing scope merge), `SyncWire.kt` (DS1 lines) |
+| Cloud transport | `GitHubSync.kt` (orchestration), `GitHubAuth.kt`, `GitHubRepoStore.kt` (repo layout), `GitHubGitApi.kt` (REST/commit plumbing), `GitHubJson.kt` (Jackson facade), `CloudCrypto.kt` (optional AES-256-GCM upload encryption), `GitHubTrafficGovernor.kt` |
+| LAN transport | `SyncServer.kt`, `SyncSession.kt`, `SyncEngine.kt`, `SyncReconciler.kt`, `LanDiscovery.kt`, `LanScan.kt` |
+| UI | `SyncScreen.kt`, `SyncComponents.kt` (cards), `SyncControls.kt` (inputs/buttons), `SyncTheme.kt` (palette/typography), `SyncUiState.kt` (controller), `SyncUiModels.kt` (state) |
+| HTTP | `SyncHttp.kt` — OkHttp client provided by the host app; no bundled networking dependency |
+
+---
+
 ## Cloud Sync Architecture
 
 ### Auth, Private Storage & Maintenance ([GitHubSync.kt](src/main/kotlin/com/devicesync/GitHubSync.kt), [GitHubAuth.kt](src/main/kotlin/com/devicesync/GitHubAuth.kt), [GitHubRepoStore.kt](src/main/kotlin/com/devicesync/GitHubRepoStore.kt), [LocalTokenDrop.kt](src/main/kotlin/com/devicesync/LocalTokenDrop.kt))
@@ -48,7 +62,7 @@
 
 ---
 
-## Merge Rules, Profiles & Recovery ([SyncModels.kt](src/main/kotlin/com/devicesync/SyncModels.kt), [MergePlanner.kt](src/main/kotlin/com/devicesync/MergePlanner.kt), [SyncClock.kt](src/main/kotlin/com/devicesync/SyncClock.kt), [SyncWire.kt](src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](src/main/kotlin/com/devicesync/SyncEngine.kt))
+## Merge Rules, Profiles & Recovery ([SyncModels.kt](src/main/kotlin/com/devicesync/SyncModels.kt), [SyncPayload.kt](src/main/kotlin/com/devicesync/SyncPayload.kt), [SyncResult.kt](src/main/kotlin/com/devicesync/SyncResult.kt), [MergePlanner.kt](src/main/kotlin/com/devicesync/MergePlanner.kt), [MergeDomain.kt](src/main/kotlin/com/devicesync/MergeDomain.kt), [CloudPayload.kt](src/main/kotlin/com/devicesync/CloudPayload.kt), [SyncClock.kt](src/main/kotlin/com/devicesync/SyncClock.kt), [SyncWire.kt](src/main/kotlin/com/devicesync/SyncWire.kt), [SyncData.kt](src/main/kotlin/com/devicesync/SyncData.kt), [PluginRepoStore.kt](src/main/kotlin/com/devicesync/PluginRepoStore.kt), [SyncEngine.kt](src/main/kotlin/com/devicesync/SyncEngine.kt), [SyncReconciler.kt](src/main/kotlin/com/devicesync/SyncReconciler.kt))
 
 - **`DS1` Wire Protocol (`|`-escaped lines):**
   - Metadata (`device`, `new`, `account`, `accountIndex`, optional `epoch` after a Cloud DB reset, `hlc` physical:logical Hybrid Logical Clock, counts/timestamps)
@@ -74,7 +88,8 @@
 ## Privacy & Security
 
 - **Zero backend servers, analytics, or IP/region telemetry.**
-- Cloud requests go strictly over TLS-verified HTTPS (`SSLSocketFactory` + hostname verification, even for `PATCH`) to `github.com` / `api.github.com` (`User-Agent: DeviceSync-CloudStream`) and CloudStream plugin repositories when installing plugins.
+- **Optional upload encryption ([CloudCrypto.kt](src/main/kotlin/com/devicesync/CloudCrypto.kt)):** set a sync passphrase in **Sync options → Encryption** and every blob uploaded to GitHub is wrapped as `DSENC1:<salt>:<iv+ciphertext+tag>` with AES-256-GCM (PBKDF2-HMAC-SHA256, 120k iterations). The passphrase never leaves the device; a device without it fails the sync with a clear message instead of overwriting the encrypted repo. Without a passphrase the plugin behaves as before. Setting or changing the passphrase marks the repo for a one-shot seal: the next sync rewrites `base.ds1`, every `dev_*.ds1` and any legacy `profile_*.ds1` in a single atomic commit, so existing plaintext data becomes encrypted in one step rather than gradually. Re-saving the same passphrase does not trigger another rewrite, and a blob encrypted with a different passphrase aborts the seal instead of being overwritten. The passphrase survives sign-out and is only dropped when the GitHub account itself changes.
+- Cloud requests go strictly over TLS-verified HTTPS through the host app's OkHttp client (PATCH included) to `github.com` / `api.github.com` (`User-Agent: DeviceSync-CloudStream`) and CloudStream plugin repositories when installing plugins.
 - Stored device metadata is limited to `Build.MODEL` (or custom label in **Sync options**) and a permanent `h-` 10-hex SHA-256 hardware fingerprint (`ANDROID_ID` / MAC fallback) stored outside auth prefs (survives sign-out/reinstall and auto-prunes legacy duplicate ghosts).
 - **LAN Sync hardening ([SyncServer.kt](src/main/kotlin/com/devicesync/SyncServer.kt), [SyncSession.kt](src/main/kotlin/com/devicesync/SyncSession.kt), [SyncProtocol.kt](src/main/kotlin/com/devicesync/SyncProtocol.kt), [LanDiscovery.kt](src/main/kotlin/com/devicesync/LanDiscovery.kt)):**
   - `6`-digit `SecureRandom` pairing PIN (`100000..999999`, `120s` TTL, `3`-attempt per-IP lockout) and `256`-bit `SecureRandom` session token (`15m` TTL) compared with `constantTimeEquals`.
@@ -86,7 +101,7 @@
 
 ---
 
-## UI & Compatibility Notes ([SyncScreen.kt](src/main/kotlin/com/devicesync/SyncScreen.kt), [SyncComponents.kt](src/main/kotlin/com/devicesync/SyncComponents.kt))
+## UI & Compatibility Notes ([SyncScreen.kt](src/main/kotlin/com/devicesync/SyncScreen.kt), [SyncComponents.kt](src/main/kotlin/com/devicesync/SyncComponents.kt), [SyncControls.kt](src/main/kotlin/com/devicesync/SyncControls.kt), [SyncTheme.kt](src/main/kotlin/com/devicesync/SyncTheme.kt), [SyncUiModels.kt](src/main/kotlin/com/devicesync/SyncUiModels.kt))
 
 - **Compose ABI (`compileOnly` `1.7.6` -> CloudStream `1.11.x`):** Pure `foundation` / `BasicText` / fractional widths (avoids Material3 and `Modifier.weight` signature drift).
 - **Mobile + Android TV:** Adaptive layout (`detectWideOrTv`) switches between Phone (`MobileHeaderBar` + `DockedBottomNav`) and TV / ≥700dp widescreens (`TvSideNavRail` + two-column D-pad grids), with `THIS DEVICE` inline rename + active `PROFILE` tiles, clean `ConnectedDevicesCard` rows, D-pad focus rings (`onFocusChanged`), QR codes via pure-Kotlin `QrCode.kt`, and `decorView.rootWindowInsets` (`systemBars | displayCutout | ime`) padding.

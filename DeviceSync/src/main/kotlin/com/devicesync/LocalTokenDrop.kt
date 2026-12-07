@@ -45,19 +45,11 @@ internal class LocalTokenDropServer(
 
         internal fun encodeBase64Url(bytes: ByteArray): String {
             require(bytes.size % 3 == 0)
-            val out = StringBuilder((bytes.size / 3) * 4)
-            var i = 0
-            while (i < bytes.size) {
-                val n = ((bytes[i].toInt() and 0xFF) shl 16) or
-                    ((bytes[i + 1].toInt() and 0xFF) shl 8) or
-                    (bytes[i + 2].toInt() and 0xFF)
-                out.append(B64_URL[(n ushr 18) and 0x3F])
-                out.append(B64_URL[(n ushr 12) and 0x3F])
-                out.append(B64_URL[(n ushr 6) and 0x3F])
-                out.append(B64_URL[n and 0x3F])
-                i += 3
-            }
-            return out.toString()
+            // Reuse the single Kotlin Base64 codec; only the alphabet differs.
+            return Base64Codec.encode(bytes)
+                .replace('+', '-')
+                .replace('/', '_')
+                .trimEnd('=')
         }
 
         internal fun unmaskHex(cipherHex: String, pad: ByteArray): String? {
