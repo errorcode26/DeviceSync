@@ -1,0 +1,22 @@
+[
+    {
+        "url": "https://raw.githubusercontent.com/errorcode26/DeviceSync/builds/DeviceSync.cs3",
+        "status": 1,
+        "version": 31,
+        "name": "DeviceSync",
+        "internalName": "DeviceSync",
+        "authors": [
+            "PluginAuthor"
+        ],
+        "description": "Local network sync for installed plugins, watch history and bookmarks between devices.",
+        "fileSize": 577913,
+        "repositoryUrl": "https://github.com/errorcode26/DeviceSync",
+        "language": "en",
+        "tvTypes": [
+            "Others"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/google/material-design-icons/master/png/action/sync/materialicons/48dp/2x/baseline_sync_black_48dp.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-1c9a2d7efa98cbabf99e703acc4c9150b72103cdfc2f2a8644873beb4df2a9cf"
+    }
+]
